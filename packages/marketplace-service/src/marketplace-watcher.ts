@@ -1,6 +1,6 @@
 import type { SplitterCheck } from '@solarpunk/erc8004-adapter';
 import type { SplitterTerms, Store } from './db.js';
-import type { BatchProvisioning } from './marketplace-config.js';
+import type { BatchProvisioning, OnboardingFee } from './marketplace-config.js';
 
 export interface SplitterLinkLog {
   agentId: bigint;
@@ -13,6 +13,8 @@ export interface WatcherDeps {
   latestBlock(): Promise<number>;
   /** The factory's terms right now — what the next clone will get. */
   factoryTerms(): Promise<SplitterTerms>;
+  /** The factory's onboarding fee right now; null when it charges none. */
+  onboardingFee?(): Promise<OnboardingFee | null>;
   /** Terms of every clone created in the range (factory `SplitterCreated`, paged). */
   splitterCreated(fromBlock: number, toBlock: number): Promise<SplitterTerms[]>;
   /** `agent_splitter` links set in the range (IdentityRegistry `MetadataSet`, paged). */
@@ -45,6 +47,7 @@ export class MarketplaceWatcher {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
   private current: SplitterTerms | null = null;
+  private fee: OnboardingFee | null = null;
 
   constructor(
     private readonly deps: WatcherDeps,
@@ -55,6 +58,7 @@ export class MarketplaceWatcher {
     const { store } = this.deps;
     const current = await this.deps.factoryTerms();
     this.current = current;
+    if (this.deps.onboardingFee) this.fee = await this.deps.onboardingFee();
     const safeHead = (await this.deps.latestBlock()) - this.options.confirmations;
     const checkpoint = store.watcherCheckpoint();
 
@@ -80,6 +84,11 @@ export class MarketplaceWatcher {
   /** The factory's terms as of the last tick (null before the first). */
   get factoryTerms(): SplitterTerms | null {
     return this.current;
+  }
+
+  /** The factory's onboarding fee as of the last tick (null: none, or before the first tick). */
+  get onboardingFee(): OnboardingFee | null {
+    return this.fee;
   }
 
   /** Ticks until the scan reaches the head (startup: the accepted terms must be complete). */

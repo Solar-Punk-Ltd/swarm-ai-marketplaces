@@ -3,6 +3,8 @@ pragma solidity 0.8.30;
 
 import {Clones} from "@openzeppelin/contracts/proxy/Clones.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {RevenueSplitter, SPLITTER_MAX_TAX_BPS} from "./RevenueSplitter.sol";
 
 /// @title SplitterFactory
@@ -16,6 +18,8 @@ import {RevenueSplitter, SPLITTER_MAX_TAX_BPS} from "./RevenueSplitter.sol";
 ///      seller pays for it rather than the operator who later runs a sweep, and a published
 ///      `payTo` always has code behind it.
 contract SplitterFactory is Ownable {
+    using SafeERC20 for IERC20;
+
     /// @notice The clone target. Deployed by this factory's constructor so implementation and
     ///         factory can never be mismatched.
     address public immutable implementation;
@@ -26,6 +30,13 @@ contract SplitterFactory is Ownable {
 
     /// @notice Sales tax in basis points applied to clones created from now on.
     uint16 public defaultTaxBps;
+
+    /// @notice ERC-20 the onboarding fee is paid in. Zero address when there is no fee.
+    address public onboardingFeeToken;
+
+    /// @notice One-time fee, in `onboardingFeeToken` base units, charged when a seller's clone is
+    ///         created and paid to the current treasury. Zero = no fee. Existing clones never pay.
+    uint256 public onboardingFee;
 
     /// @notice seller => splitter clone. Zero address when the seller has no clone yet.
     mapping(address => address) public splitterOf;
@@ -41,27 +52,48 @@ contract SplitterFactory is Ownable {
     );
     event TreasuryUpdated(address indexed previousTreasury, address indexed newTreasury);
     event DefaultTaxBpsUpdated(uint16 previousTaxBps, uint16 newTaxBps);
+    event OnboardingFeeUpdated(
+        address previousToken, uint256 previousAmount, address newToken, uint256 newAmount
+    );
+    event OnboardingFeePaid(
+        address indexed seller, address indexed payer, address token, uint256 amount
+    );
 
     /// @notice One splitter in a batch reverted and was skipped. The rest of the batch still ran.
     event DistributeSkipped(address indexed splitter, address indexed token);
 
     error ZeroAddress();
     error TaxTooHigh(uint16 taxBps, uint16 maxTaxBps);
+    error FeeTokenRequired();
     error OffsetOutOfRange(uint256 offset, uint256 length);
 
-    constructor(address owner_, address treasury_, uint16 defaultTaxBps_) Ownable(owner_) {
+    constructor(
+        address owner_,
+        address treasury_,
+        uint16 defaultTaxBps_,
+        address onboardingFeeToken_,
+        uint256 onboardingFee_
+    ) Ownable(owner_) {
         if (treasury_ == address(0)) revert ZeroAddress();
         _requireTaxWithinCeiling(defaultTaxBps_);
+        _requireValidFee(onboardingFeeToken_, onboardingFee_);
 
         implementation = address(new RevenueSplitter());
         treasury = treasury_;
         defaultTaxBps = defaultTaxBps_;
+        onboardingFeeToken = onboardingFeeToken_;
+        onboardingFee = onboardingFee_;
     }
 
     /// @notice Deploy `seller`'s splitter clone, or return the one they already have.
     /// @dev The `splitterOf` early-return is load-bearing, not a convenience: it is the only
     ///      thing keeping a seller's clone unique. Being idempotent also means a caller can run
     ///      this before distributing without checking first, and a repeat call costs one read.
+    ///
+    ///      A new clone costs the onboarding fee, pulled from the caller (who has approved this
+    ///      factory) to the treasury; a failed pull reverts the creation. The caller need not be
+    ///      the seller. The pull runs after the state writes, so a re-entering token finds the
+    ///      clone already recorded and gets the free early return.
     function createSplitter(address seller) external returns (address splitter) {
         if (seller == address(0)) revert ZeroAddress();
 
@@ -74,6 +106,13 @@ contract SplitterFactory is Ownable {
         RevenueSplitter(splitter).initialize(seller, treasury, defaultTaxBps);
 
         emit SplitterCreated(seller, splitter, treasury, defaultTaxBps);
+
+        uint256 fee = onboardingFee;
+        if (fee > 0) {
+            address token = onboardingFeeToken;
+            IERC20(token).safeTransferFrom(msg.sender, treasury, fee);
+            emit OnboardingFeePaid(seller, msg.sender, token, fee);
+        }
     }
 
     /// @notice How many splitter clones this factory has created.
@@ -190,6 +229,19 @@ contract SplitterFactory is Ownable {
         _requireTaxWithinCeiling(defaultTaxBps_);
         emit DefaultTaxBpsUpdated(defaultTaxBps, defaultTaxBps_);
         defaultTaxBps = defaultTaxBps_;
+    }
+
+    /// @notice Set the onboarding fee charged for clones created from now on. `amount` 0 = no fee.
+    function setOnboardingFee(address token, uint256 amount) external onlyOwner {
+        _requireValidFee(token, amount);
+        emit OnboardingFeeUpdated(onboardingFeeToken, onboardingFee, token, amount);
+        onboardingFeeToken = token;
+        onboardingFee = amount;
+    }
+
+    /// @dev A fee needs a token to be paid in; with no fee the token is irrelevant.
+    function _requireValidFee(address token, uint256 amount) private pure {
+        if (amount > 0 && token == address(0)) revert FeeTokenRequired();
     }
 
     /// @dev `initialize` enforces this too; checking here surfaces a bad rate at configuration

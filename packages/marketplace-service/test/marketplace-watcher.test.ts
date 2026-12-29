@@ -1,6 +1,7 @@
 import { Wallet } from 'ethers';
 import type { SplitterCheck } from '@solarpunk/erc8004-adapter';
 import { Store, type SplitterTerms } from '../src/db.js';
+import type { OnboardingFee } from '../src/marketplace-config.js';
 import {
   MarketplaceWatcher,
   type SplitterLinkLog,
@@ -63,6 +64,20 @@ describe('MarketplaceWatcher', () => {
     expect(accepted()).toHaveLength(2);
     expect(watcher.factoryTerms).toEqual(NEW);
     expect(deps.store.watcherCheckpoint()).toBe(199);
+  });
+
+  it('reads the onboarding fee each tick', async () => {
+    const fee = { asset: treasury, amount: 25n };
+    const onboardingFee = jest.fn(async (): Promise<OnboardingFee | null> => fee);
+    const { watcher } = setup({ onboardingFee });
+
+    expect(watcher.onboardingFee).toBeNull();
+    await watcher.tick();
+    expect(watcher.onboardingFee).toEqual(fee);
+
+    onboardingFee.mockResolvedValueOnce(null);
+    await watcher.tick();
+    expect(watcher.onboardingFee).toBeNull();
   });
 
   it('keeps the scanned terms across restarts and resumes from the checkpoint', async () => {

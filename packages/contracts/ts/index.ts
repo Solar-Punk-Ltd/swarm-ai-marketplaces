@@ -1,5 +1,5 @@
 import type { Account, Address, Chain, Hash, PublicClient, WalletClient } from 'viem';
-import { getAddress } from 'viem';
+import { erc20Abi, getAddress } from 'viem';
 import { REVENUE_SPLITTER_ABI, SPLITTER_FACTORY_ABI } from './abis';
 
 export { REVENUE_SPLITTER_ABI, SPLITTER_FACTORY_ABI } from './abis';
@@ -27,6 +27,12 @@ export interface SplitterTerms {
   taxBps: number;
 }
 
+/** The fee a new clone costs, in base units of `token`. */
+export interface OnboardingFee {
+  token: Address;
+  amount: bigint;
+}
+
 /** A wallet client that already carries an account and chain, so writes need no extra args. */
 type ReadyWalletClient = WalletClient & { account: Account; chain: Chain };
 
@@ -52,17 +58,90 @@ export async function splitterOf(
 }
 
 /**
+ * The onboarding fee the factory charges for a new clone, or `undefined` when there is none.
+ * A factory deployed before the fee existed has no such getter; it counts as no fee.
+ */
+export async function onboardingFee(
+  client: PublicClient,
+  factory: Address,
+): Promise<OnboardingFee | undefined> {
+  const address = getAddress(factory);
+  let amount: bigint;
+  try {
+    amount = await client.readContract({
+      address,
+      abi: SPLITTER_FACTORY_ABI,
+      functionName: 'onboardingFee',
+    });
+  } catch {
+    return undefined;
+  }
+  if (amount === 0n) return undefined;
+  const token = await client.readContract({
+    address,
+    abi: SPLITTER_FACTORY_ABI,
+    functionName: 'onboardingFeeToken',
+  });
+  return { token, amount };
+}
+
+/**
  * Deploy the seller's splitter if it does not exist yet, and return its address either way.
  * `createSplitter` is idempotent on-chain, but the read short-circuits the tx in the common case.
+ *
+ * When the factory charges an onboarding fee, the wallet pays it: this checks its balance (a
+ * readable error instead of a revert) and approves exactly the fee if the allowance is short.
  */
 export async function ensureSplitter(
   publicClient: PublicClient,
   walletClient: ReadyWalletClient,
   factory: Address,
   seller: Address,
-): Promise<{ splitter: Address; deployed: boolean; txHash?: Hash }> {
+): Promise<{
+  splitter: Address;
+  deployed: boolean;
+  txHash?: Hash;
+  feePaid?: OnboardingFee & { approveTxHash?: Hash };
+}> {
   const existing = await splitterOf(publicClient, factory, seller);
   if (existing) return { splitter: existing, deployed: false };
+
+  const fee = await onboardingFee(publicClient, factory);
+  let approveTxHash: Hash | undefined;
+  if (fee) {
+    const payer = walletClient.account.address;
+    const [balance, allowance] = await Promise.all([
+      publicClient.readContract({
+        address: fee.token,
+        abi: erc20Abi,
+        functionName: 'balanceOf',
+        args: [payer],
+      }),
+      publicClient.readContract({
+        address: fee.token,
+        abi: erc20Abi,
+        functionName: 'allowance',
+        args: [payer, getAddress(factory)],
+      }),
+    ]);
+    if (balance < fee.amount) {
+      throw new Error(
+        `Insufficient onboarding fee balance: ${payer} holds ${balance} of token ${fee.token}, ` +
+          `the factory charges ${fee.amount} (base units) for a new splitter.`,
+      );
+    }
+    if (allowance < fee.amount) {
+      approveTxHash = await walletClient.writeContract({
+        address: fee.token,
+        abi: erc20Abi,
+        functionName: 'approve',
+        args: [getAddress(factory), fee.amount],
+        account: walletClient.account,
+        chain: walletClient.chain,
+      });
+      await publicClient.waitForTransactionReceipt({ hash: approveTxHash });
+    }
+  }
 
   const txHash = await walletClient.writeContract({
     address: getAddress(factory),
@@ -79,7 +158,12 @@ export async function ensureSplitter(
   if (!splitter) {
     throw new Error(`createSplitter succeeded in ${txHash} but splitterOf(${seller}) is unset.`);
   }
-  return { splitter, deployed: true, txHash };
+  return {
+    splitter,
+    deployed: true,
+    txHash,
+    feePaid: fee ? { ...fee, approveTxHash } : undefined,
+  };
 }
 
 /** Read a clone's frozen terms. Useful as a buyer-side check that `payTo` is a real splitter. */

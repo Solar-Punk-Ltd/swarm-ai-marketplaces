@@ -17,10 +17,10 @@ want credited.
 
 ## Contracts
 
-| Contract          | Role                                                                                                                                                                                          |
-| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `RevenueSplitter` | Clone target. `(seller, treasury, taxBps)` frozen by a one-shot `initialize`. `distribute(token)` sweeps its own balance for that token.                                                      |
-| `SplitterFactory` | Deploys one EIP-1167 clone per seller and records it in `splitterOf`. Owns the treasury address and default rate for _future_ clones, keeps the clone registry, and batches sweeps across it. |
+| Contract          | Role                                                                                                                                                                                                          |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `RevenueSplitter` | Clone target. `(seller, treasury, taxBps)` frozen by a one-shot `initialize`. `distribute(token)` sweeps its own balance for that token.                                                                      |
+| `SplitterFactory` | Deploys one EIP-1167 clone per seller and records it in `splitterOf`. Owns the treasury address, default rate and onboarding fee for _future_ clones, keeps the clone registry, and batches sweeps across it. |
 
 Two properties the rest of the system depends on:
 
@@ -42,6 +42,22 @@ always sum to exactly the balance.
 
 `MAX_TAX_BPS` (2000 = 20%) is a hard ceiling enforced in `initialize`, so a misconfigured factory
 can never mint a clone that swallows a seller's proceeds.
+
+## Onboarding fee
+
+A marketplace can charge sellers a one-time fee for joining, set by `onboardingFee` /
+`onboardingFeeToken` on the factory (`0` = no fee, the default). `createSplitter` collects it
+when it creates a clone:
+
+1. The payer (whoever calls `createSplitter`, usually the seller) approves the factory for the fee
+   in `onboardingFeeToken`.
+2. `createSplitter(seller)` creates and records the clone, then pulls the fee from the caller to
+   the current `treasury` and emits `OnboardingFeePaid(seller, payer, token, amount)`.
+3. If the pull fails (no allowance or balance), the whole call reverts and no clone exists.
+
+A seller who already has a clone gets it back for free. The owner changes the fee with
+`setOnboardingFee(token, amount)`; like the tax terms, it applies to clones created afterwards.
+The TypeScript `ensureSplitter` checks the balance and approves the fee before creating.
 
 ## Collecting
 
@@ -103,7 +119,8 @@ installed. Regenerate it whenever the Solidity changes.
 ## Deploy
 
 The tax terms come from the marketplace config file (`marketplace.config.json` at the repo root,
-copied from `marketplace.config.example.json`): `treasury`, `taxBps` and optional `factoryOwner`.
+copied from `marketplace.config.example.json`): `treasury`, `taxBps`, optional `factoryOwner` and
+optional `onboardingFee` (`{ "asset": "0x<token>", "amount": "<base units>" }`, `"0"` = none).
 
 ```bash
 MARKETPLACE_CONFIG=../../marketplace.config.json PRIVATE_KEY=0x... \
@@ -113,13 +130,13 @@ MARKETPLACE_CONFIG=../../marketplace.config.json PRIVATE_KEY=0x... \
 The script writes the new factory address and its deploy block back into the config file
 (`splitterFactory`, `splitterFactoryDeployBlock`), where `marketplace-service` reads them, and
 also writes `deployments/<DEPLOYMENT_NAME>.json` (default `base-sepolia`). Without
-`MARKETPLACE_CONFIG` it falls back to `TREASURY_ADDRESS` / `DEFAULT_TAX_BPS` / `FACTORY_OWNER` env
-variables and writes only the deployments file. A config file outside the repo root needs its own
+`MARKETPLACE_CONFIG` it falls back to `TREASURY_ADDRESS` / `DEFAULT_TAX_BPS` / `FACTORY_OWNER` /
+`ONBOARDING_FEE_TOKEN` / `ONBOARDING_FEE` env variables and writes only the deployments file. A config file outside the repo root needs its own
 `fs_permissions` entry in `foundry.toml`.
 
-### Changing the tax rate or treasury
+### Changing the tax rate, treasury or onboarding fee
 
-Edit `taxBps` / `treasury` in the config file, then apply them with the factory owner key:
+Edit `taxBps` / `treasury` / `onboardingFee` in the config file, then apply them with the factory owner key:
 
 ```bash
 MARKETPLACE_CONFIG=../../marketplace.config.json PRIVATE_KEY=0x<owner> \

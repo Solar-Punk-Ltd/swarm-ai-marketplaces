@@ -5,6 +5,7 @@ import {
   readMarketplaceConfig,
   type BatchProvisioning,
   type MarketplaceConfig,
+  type OnboardingFee,
 } from './marketplace-config.js';
 
 // Everything marketplace-specific comes from here — the repo is a framework for many
@@ -26,7 +27,7 @@ export interface ServiceConfig {
   // factory's current terms are accepted.
   splitterFactoryDeployBlock?: number;
   // Terms the config file asks the factory to have (applied on-chain by contracts' SyncTerms).
-  desiredTerms: { treasury?: string; taxBps?: number };
+  desiredTerms: { treasury?: string; taxBps?: number; onboardingFee?: OnboardingFee };
   acceptedAssets: string[];
   valueFloor: { asset: string; amount: bigint }[];
   score: { min: number; max: number; decimals: number };
@@ -162,7 +163,11 @@ export function loadConfig(): ServiceConfig {
       file?.erc8004.reputationRegistry,
     splitterFactory,
     splitterFactoryDeployBlock: file?.splitterFactoryDeployBlock,
-    desiredTerms: { treasury: file?.treasury, taxBps: file?.taxBps },
+    desiredTerms: {
+      treasury: file?.treasury,
+      taxBps: file?.taxBps,
+      onboardingFee: file?.onboardingFee,
+    },
     acceptedAssets,
     valueFloor: fromEnv('VALUE_FLOOR', parseValueFloor) ?? file?.valueFloor ?? [],
     score,

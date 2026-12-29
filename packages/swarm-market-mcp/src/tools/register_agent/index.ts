@@ -321,6 +321,7 @@ export async function registerAgent(args: RegisterAgentArgs): Promise<ToolRespon
         splitter.address = read.splitter;
         splitter.treasury = read.treasury;
         splitter.taxBps = read.taxBps;
+        splitter.onboardingFee = read.onboardingFee;
         splitter.status = read.deployed ? 'existing' : 'would-deploy';
       } else {
         const ensured = await createSplitter(splitterCtx);
@@ -328,6 +329,7 @@ export async function registerAgent(args: RegisterAgentArgs): Promise<ToolRespon
         splitter.treasury = ensured.treasury;
         splitter.taxBps = ensured.taxBps;
         splitter.txHash = ensured.txHash;
+        splitter.onboardingFee = ensured.feePaid;
         splitter.status = ensured.alreadyExisted ? 'existing' : 'deployed';
       }
     } catch (err) {

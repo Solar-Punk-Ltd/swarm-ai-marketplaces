@@ -521,6 +521,17 @@ export const SwarmMarketToolsSchema = [
             treasury: { type: 'string' },
             taxBps: { type: 'number' },
             txHash: { type: 'string' },
+            onboardingFee: {
+              type: 'object',
+              description:
+                "Factory's onboarding fee (amount in base units of token): what a deploy would pay, or what was paid.",
+              properties: {
+                token: { type: 'string' },
+                amount: { type: 'string' },
+                approveTxHash: { type: 'string' },
+              },
+              required: ['token', 'amount'],
+            },
             error: { type: 'string' },
           },
           required: ['status', 'address', 'seller', 'factory'],
@@ -689,6 +700,13 @@ export const SwarmMarketToolsSchema = [
         deployed: { type: 'boolean', description: 'Whether the seller has a clone on-chain.' },
         treasury: { type: 'string', description: "Treasury frozen into the clone's terms." },
         taxBps: { type: 'number', description: 'Sales tax in basis points (500 = 5%).' },
+        onboardingFee: {
+          type: 'object',
+          description:
+            'When no clone exists yet: the fee creating one costs (amount in base units of token), paid by register_agent.',
+          properties: { token: { type: 'string' }, amount: { type: 'string' } },
+          required: ['token', 'amount'],
+        },
         note: { type: 'string', description: 'Next step, when no clone exists yet.' },
       },
       required: ['splitter', 'seller', 'factory', 'deployed'],

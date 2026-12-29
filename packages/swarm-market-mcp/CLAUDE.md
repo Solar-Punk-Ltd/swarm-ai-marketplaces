@@ -126,6 +126,14 @@ error response: a text-only error would discard the token id the caller just pai
 post-mint card write yields `identity.status: "incomplete"` with `agentId` populated and an
 explanatory `warnings[]` entry; the next call repairs it.
 
+**Onboarding fee.** When the marketplace's factory charges one (`onboardingFee` in its
+`marketplace.config.json`), deploying the clone pays it from `PRIVATE_KEY`: `ensureSplitter` checks
+the balance, approves exactly the fee if needed, then calls `createSplitter`, which pulls it to the
+treasury. The wallet must hold the fee token. `splitter.onboardingFee` reports what a deploy would
+pay (`would-deploy`, also in `get_split_contract` while no clone exists) or what was paid
+(`deployed`). An existing clone costs nothing; a short balance fails the splitter step with a
+readable error.
+
 **Agent wallet (step G, never fatal).** Proof-of-Purchase only counts a sale if the splitter's
 seller is the agent's NFT owner or its ERC-8004 agent wallet (root `CLAUDE.md`, PoP rule 2). When
 the seller (`seller` / `AGENT_PAYMENT_ADDRESS`) is not the `PRIVATE_KEY` owner, `register_agent`

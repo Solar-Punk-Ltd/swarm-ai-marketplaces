@@ -3,6 +3,7 @@ pragma solidity 0.8.30;
 
 import {Test} from "forge-std/Test.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {IERC20Errors} from "@openzeppelin/contracts/interfaces/draft-IERC6093.sol";
 import {RevenueSplitter, SPLITTER_MAX_TAX_BPS} from "../src/RevenueSplitter.sol";
 import {SplitterFactory} from "../src/SplitterFactory.sol";
 import {MockERC20} from "./mocks/MockERC20.sol";
@@ -19,9 +20,10 @@ contract SplitterFactoryTest is Test {
     address internal constant STRANGER = address(0xBEEF);
 
     uint16 internal constant TAX_BPS = 500; // 5%
+    uint256 internal constant FEE = 25e6; // 25 USDC
 
     function setUp() public {
-        factory = new SplitterFactory(OWNER, TREASURY, TAX_BPS);
+        factory = new SplitterFactory(OWNER, TREASURY, TAX_BPS, address(0), 0);
         usdc = new MockERC20("USD Coin", "USDC", 6);
     }
 
@@ -307,12 +309,140 @@ contract SplitterFactoryTest is Test {
         vm.expectRevert(
             abi.encodeWithSelector(SplitterFactory.TaxTooHigh.selector, tooHigh, SPLITTER_MAX_TAX_BPS)
         );
-        new SplitterFactory(OWNER, TREASURY, tooHigh);
+        new SplitterFactory(OWNER, TREASURY, tooHigh, address(0), 0);
     }
 
     function test_constructor_revertsOnZeroTreasury() public {
         vm.expectRevert(SplitterFactory.ZeroAddress.selector);
-        new SplitterFactory(OWNER, address(0), TAX_BPS);
+        new SplitterFactory(OWNER, address(0), TAX_BPS, address(0), 0);
+    }
+
+    // --- onboarding fee ---
+
+    function test_onboardingFee_noneByDefault() public {
+        assertEq(factory.onboardingFee(), 0);
+        assertEq(factory.onboardingFeeToken(), address(0));
+        // No allowance needed when there is no fee.
+        vm.prank(SELLER);
+        factory.createSplitter(SELLER);
+        assertTrue(factory.splitterOf(SELLER) != address(0));
+    }
+
+    function test_onboardingFee_pulledToTreasuryOnCreate() public {
+        _setFee(FEE);
+        usdc.mint(SELLER, FEE);
+        vm.startPrank(SELLER);
+        usdc.approve(address(factory), FEE);
+
+        vm.expectEmit(true, true, false, true, address(factory));
+        emit SplitterFactory.OnboardingFeePaid(SELLER, SELLER, address(usdc), FEE);
+        factory.createSplitter(SELLER);
+        vm.stopPrank();
+
+        assertEq(usdc.balanceOf(TREASURY), FEE);
+        assertEq(usdc.balanceOf(SELLER), 0);
+    }
+
+    function test_onboardingFee_notChargedForExistingClone() public {
+        _setFee(FEE);
+        usdc.mint(SELLER, 2 * FEE);
+        vm.startPrank(SELLER);
+        usdc.approve(address(factory), 2 * FEE);
+        address first = factory.createSplitter(SELLER);
+        address second = factory.createSplitter(SELLER);
+        vm.stopPrank();
+
+        assertEq(first, second);
+        assertEq(usdc.balanceOf(TREASURY), FEE, "a repeat create must be free");
+    }
+
+    function test_onboardingFee_unpaidRevertsAndCreatesNothing() public {
+        _setFee(FEE);
+        usdc.mint(SELLER, FEE);
+
+        vm.prank(SELLER);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IERC20Errors.ERC20InsufficientAllowance.selector, address(factory), 0, FEE
+            )
+        );
+        factory.createSplitter(SELLER);
+
+        assertEq(factory.splitterOf(SELLER), address(0));
+        assertEq(factory.splitterCount(), 0);
+    }
+
+    function test_onboardingFee_paidByCallerNotSeller() public {
+        _setFee(FEE);
+        usdc.mint(STRANGER, FEE);
+        vm.startPrank(STRANGER);
+        usdc.approve(address(factory), FEE);
+        factory.createSplitter(SELLER);
+        vm.stopPrank();
+
+        assertEq(usdc.balanceOf(STRANGER), 0);
+        assertEq(usdc.balanceOf(TREASURY), FEE);
+        assertEq(RevenueSplitter(factory.splitterOf(SELLER)).seller(), SELLER);
+    }
+
+    function test_onboardingFee_goesToCurrentTreasury() public {
+        _setFee(FEE);
+        address newTreasury = address(0xFEE);
+        vm.prank(OWNER);
+        factory.setTreasury(newTreasury);
+
+        usdc.mint(SELLER, FEE);
+        vm.startPrank(SELLER);
+        usdc.approve(address(factory), FEE);
+        factory.createSplitter(SELLER);
+        vm.stopPrank();
+
+        assertEq(usdc.balanceOf(newTreasury), FEE);
+    }
+
+    function test_setOnboardingFee_appliesToNextCreate() public {
+        factory.createSplitter(SELLER); // free
+
+        _setFee(FEE);
+        vm.prank(OTHER_SELLER);
+        vm.expectRevert();
+        factory.createSplitter(OTHER_SELLER);
+
+        vm.prank(OWNER);
+        factory.setOnboardingFee(address(0), 0);
+        factory.createSplitter(OTHER_SELLER);
+        assertEq(factory.splitterCount(), 2);
+    }
+
+    function test_setOnboardingFee_emitsUpdate() public {
+        vm.expectEmit(false, false, false, true, address(factory));
+        emit SplitterFactory.OnboardingFeeUpdated(address(0), 0, address(usdc), FEE);
+        _setFee(FEE);
+        assertEq(factory.onboardingFeeToken(), address(usdc));
+        assertEq(factory.onboardingFee(), FEE);
+    }
+
+    function test_setOnboardingFee_onlyOwner() public {
+        vm.prank(STRANGER);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, STRANGER));
+        factory.setOnboardingFee(address(usdc), FEE);
+    }
+
+    function test_setOnboardingFee_revertsWithoutToken() public {
+        vm.prank(OWNER);
+        vm.expectRevert(SplitterFactory.FeeTokenRequired.selector);
+        factory.setOnboardingFee(address(0), FEE);
+    }
+
+    function test_constructor_revertsOnFeeWithoutToken() public {
+        vm.expectRevert(SplitterFactory.FeeTokenRequired.selector);
+        new SplitterFactory(OWNER, TREASURY, TAX_BPS, address(0), FEE);
+    }
+
+    function test_constructor_setsOnboardingFee() public {
+        SplitterFactory charged = new SplitterFactory(OWNER, TREASURY, TAX_BPS, address(usdc), FEE);
+        assertEq(charged.onboardingFeeToken(), address(usdc));
+        assertEq(charged.onboardingFee(), FEE);
     }
 
     /// @dev The factory-deployed implementation must not be initializable by a passer-by.
@@ -335,6 +465,11 @@ contract SplitterFactoryTest is Test {
     }
 
     // --- helpers ---
+
+    function _setFee(uint256 amount) internal {
+        vm.prank(OWNER);
+        factory.setOnboardingFee(address(usdc), amount);
+    }
 
     /// @dev Deterministic throwaway sellers, so a test can assert per-seller payouts by index.
     function _seller(uint256 index) internal pure returns (address) {

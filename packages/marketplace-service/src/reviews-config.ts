@@ -2,6 +2,7 @@ import type { RequestHandler } from 'express';
 import type { ReviewMarketplaceConfig } from '@solarpunk/erc8004-adapter';
 import type { ServiceConfig } from './config.js';
 import type { SplitterTerms } from './db.js';
+import type { OnboardingFee } from './marketplace-config.js';
 
 /** The JSON body of GET /v1/reviews/config. Bigints are decimal strings. */
 export interface PublicReviewConfig {
@@ -52,6 +53,8 @@ export interface PublicMarketplaceConfig {
   factoryTerms: SplitterTerms;
   // Every clone's terms that PoP accepts (factoryTerms plus earlier rates).
   splitterTerms: SplitterTerms[];
+  // What a seller pays when their clone is created; read from chain. Null = no fee.
+  onboardingFee: { asset: string; amount: string } | null;
   acceptedAssets: string[];
   valueFloor: { asset: string; amount: string }[];
   score: { min: number; max: number; decimals: number };
@@ -67,6 +70,7 @@ export function publicMarketplaceConfig(
   review: ReviewMarketplaceConfig,
   config: ServiceConfig,
   factoryTerms: SplitterTerms,
+  onboardingFee: OnboardingFee | null,
 ): PublicMarketplaceConfig {
   return {
     network: config.network,
@@ -77,6 +81,9 @@ export function publicMarketplaceConfig(
     splitterFactoryDeployBlock: config.splitterFactoryDeployBlock ?? null,
     factoryTerms,
     splitterTerms: review.splitterTerms,
+    onboardingFee: onboardingFee
+      ? { asset: onboardingFee.asset, amount: onboardingFee.amount.toString() }
+      : null,
     acceptedAssets: review.acceptedAssets,
     valueFloor: review.valueFloor.map((f) => ({ asset: f.asset, amount: f.amount.toString() })),
     score: config.score,

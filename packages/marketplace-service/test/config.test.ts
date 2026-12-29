@@ -84,6 +84,31 @@ describe('parseMarketplaceConfig', () => {
     });
   });
 
+  it('reads the onboarding fee; blank or "0" means none', () => {
+    expect(parseMarketplaceConfig(fileBody).onboardingFee).toBeUndefined();
+    expect(
+      parseMarketplaceConfig({ ...fileBody, onboardingFee: { asset: '', amount: '0' } })
+        .onboardingFee,
+    ).toBeUndefined();
+    expect(
+      parseMarketplaceConfig({ ...fileBody, onboardingFee: { asset: '', amount: '' } })
+        .onboardingFee,
+    ).toBeUndefined();
+    expect(
+      parseMarketplaceConfig({ ...fileBody, onboardingFee: { asset: token, amount: '25000000' } })
+        .onboardingFee,
+    ).toEqual({ asset: token, amount: 25_000_000n });
+  });
+
+  it('rejects a fee without a token or with a non-integer amount', () => {
+    expect(() =>
+      parseMarketplaceConfig({ ...fileBody, onboardingFee: { asset: '', amount: '5' } }),
+    ).toThrow('onboardingFee.asset');
+    expect(() =>
+      parseMarketplaceConfig({ ...fileBody, onboardingFee: { asset: token, amount: '1.5' } }),
+    ).toThrow('onboardingFee.amount');
+  });
+
   it('rejects bad values with the field name', () => {
     expect(() => parseMarketplaceConfig({ ...fileBody, taxBps: 20_000 })).toThrow('taxBps');
     expect(() => parseMarketplaceConfig({ ...fileBody, treasury: '0x12' })).toThrow('treasury');

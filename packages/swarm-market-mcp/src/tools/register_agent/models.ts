@@ -94,6 +94,11 @@ export interface RegisterAgentSplitter {
   treasury?: string;
   taxBps?: number;
   txHash?: string;
+  /**
+   * The factory's onboarding fee (`amount` in base units of `token`): what a deploy would pay
+   * (`would-deploy`), or what was paid (`deployed`, with the approve tx when one was needed).
+   */
+  onboardingFee?: { token: string; amount: string; approveTxHash?: string };
   error?: string;
 }
 

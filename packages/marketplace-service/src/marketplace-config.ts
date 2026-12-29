@@ -3,6 +3,12 @@ import { getAddress, isAddress } from 'ethers';
 
 export type BatchProvisioning = 'first_review' | 'registration';
 
+/** One-time fee a seller pays when their splitter clone is created (base units of `asset`). */
+export interface OnboardingFee {
+  asset: string;
+  amount: bigint;
+}
+
 /**
  * The marketplace's own settings, read from `marketplace.config.json` (see the repo-root
  * `marketplace.config.example.json`). One file per marketplace: the contracts deploy script reads
@@ -15,6 +21,8 @@ export interface MarketplaceConfig {
   treasury?: string;
   taxBps?: number;
   factoryOwner?: string;
+  // Desired seller onboarding fee; undefined = none. Also applied by the deploy script / SyncTerms.
+  onboardingFee?: OnboardingFee;
   // Written by the contracts deploy script.
   splitterFactory?: string;
   splitterFactoryDeployBlock?: number;
@@ -105,6 +113,20 @@ export function parseMarketplaceConfig(
     return { asset: address(f.asset, `valueFloor[${i}].asset`), amount: BigInt(amount as string) };
   });
 
+  let onboardingFee: OnboardingFee | undefined;
+  if (root.onboardingFee !== undefined && root.onboardingFee !== null) {
+    const f = obj(root.onboardingFee, 'onboardingFee');
+    const raw = typeof f.amount === 'number' ? String(f.amount) : (f.amount ?? '');
+    if (typeof raw !== 'string' || !/^[0-9]*$/.test(raw)) {
+      fail('onboardingFee.amount', 'must be a base-unit integer (string)');
+    }
+    const amount = BigInt((raw as string) || '0');
+    // Blank or "0" = no fee; the example file ships that placeholder.
+    if (amount > 0n) {
+      onboardingFee = { asset: address(f.asset, 'onboardingFee.asset'), amount };
+    }
+  }
+
   const score = obj(root.score ?? {}, 'score');
   const parsedScore = {
     min: int(score.min, 'score.min', 0),
@@ -125,6 +147,7 @@ export function parseMarketplaceConfig(
     treasury: optAddress(root.treasury, 'treasury'),
     taxBps: optInt(root.taxBps, 'taxBps', 10_000),
     factoryOwner: optAddress(root.factoryOwner, 'factoryOwner'),
+    onboardingFee,
     splitterFactory: optAddress(root.splitterFactory, 'splitterFactory'),
     splitterFactoryDeployBlock: optInt(
       root.splitterFactoryDeployBlock,

@@ -11,7 +11,7 @@
  * deploys their own clone (`register_agent`) and so pays that gas themselves.
  */
 import type { PaymentRequirements } from '@solarpunk/swarm-catalog';
-import { ensureSplitter, splitterOf, splitterTerms } from '@solarpunk/contracts';
+import { ensureSplitter, onboardingFee, splitterOf, splitterTerms } from '@solarpunk/contracts';
 import { createPublicClient, createWalletClient, getAddress, http } from 'viem';
 import type { Account, Address, Chain, PublicClient, WalletClient } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
@@ -102,6 +102,12 @@ export async function splitterContext(): Promise<SplitterContext | undefined> {
   return { factory, seller };
 }
 
+/** The factory's onboarding fee for a new clone; `amount` in base units of `token`. */
+export interface OnboardingFeeInfo {
+  token: Address;
+  amount: string;
+}
+
 export interface ReadSplitterResult {
   /** Null until the seller has deployed their clone — never a speculative address. */
   splitter: Address | null;
@@ -110,6 +116,8 @@ export interface ReadSplitterResult {
   deployed: boolean;
   treasury?: Address;
   taxBps?: number;
+  /** Set when there is no clone yet and the factory charges a fee to create one. */
+  onboardingFee?: OnboardingFeeInfo;
 }
 
 export interface CreateSplitterResult {
@@ -121,6 +129,8 @@ export interface CreateSplitterResult {
   txHash?: string;
   treasury: Address;
   taxBps: number;
+  /** The onboarding fee paid by PRIVATE_KEY's wallet, when the factory charged one. */
+  feePaid?: OnboardingFeeInfo & { approveTxHash?: string };
 }
 
 /**
@@ -134,7 +144,14 @@ export async function readSplitter(ctx: SplitterContext): Promise<ReadSplitterRe
   const splitter = await splitterOf(client, ctx.factory, ctx.seller);
 
   if (!splitter) {
-    return { splitter: null, seller: ctx.seller, factory: ctx.factory, deployed: false };
+    const fee = await onboardingFee(client, ctx.factory);
+    return {
+      splitter: null,
+      seller: ctx.seller,
+      factory: ctx.factory,
+      deployed: false,
+      onboardingFee: fee ? { token: fee.token, amount: fee.amount.toString() } : undefined,
+    };
   }
 
   const terms = await splitterTerms(client, splitter);
@@ -152,7 +169,8 @@ export async function readSplitter(ctx: SplitterContext): Promise<ReadSplitterRe
  * Deploy the seller's splitter clone, or return the one they already have.
  *
  * Sends a transaction from `PRIVATE_KEY`, so the seller pays for their own clone rather than the
- * marketplace operator who would otherwise hit the cost during a sweep. Idempotent: a seller who
+ * marketplace operator who would otherwise hit the cost during a sweep. When the factory charges
+ * an onboarding fee, that wallet also pays it (approve + pull, in the fee token). Idempotent: a seller who
  * already has a clone gets it back with `alreadyExisted: true` and no transaction.
  */
 export async function createSplitter(ctx: SplitterContext): Promise<CreateSplitterResult> {
@@ -176,7 +194,7 @@ export async function createSplitter(ctx: SplitterContext): Promise<CreateSplitt
     };
   }
 
-  const { splitter, deployed, txHash } = await ensureSplitter(
+  const { splitter, deployed, txHash, feePaid } = await ensureSplitter(
     client,
     walletClient(),
     ctx.factory,
@@ -191,6 +209,13 @@ export async function createSplitter(ctx: SplitterContext): Promise<CreateSplitt
     txHash,
     treasury: terms.treasury,
     taxBps: terms.taxBps,
+    feePaid: feePaid
+      ? {
+          token: feePaid.token,
+          amount: feePaid.amount.toString(),
+          approveTxHash: feePaid.approveTxHash,
+        }
+      : undefined,
   };
 }
 

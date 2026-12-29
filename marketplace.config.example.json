@@ -3,6 +3,7 @@
   "treasury": "0x0000000000000000000000000000000000000001",
   "taxBps": 500,
   "factoryOwner": "",
+  "onboardingFee": { "asset": "", "amount": "0" },
   "splitterFactory": "",
   "splitterFactoryDeployBlock": 0,
   "erc8004": {

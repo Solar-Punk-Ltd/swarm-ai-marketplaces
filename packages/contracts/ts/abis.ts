@@ -115,6 +115,8 @@ export const SPLITTER_FACTORY_ABI = [
       { name: 'owner_', type: 'address', internalType: 'address' },
       { name: 'treasury_', type: 'address', internalType: 'address' },
       { name: 'defaultTaxBps_', type: 'uint16', internalType: 'uint16' },
+      { name: 'onboardingFeeToken_', type: 'address', internalType: 'address' },
+      { name: 'onboardingFee_', type: 'uint256', internalType: 'uint256' },
     ],
     stateMutability: 'nonpayable',
   },
@@ -137,6 +139,20 @@ export const SPLITTER_FACTORY_ABI = [
     name: 'defaultTaxBps',
     inputs: [],
     outputs: [{ name: '', type: 'uint16', internalType: 'uint16' }],
+    stateMutability: 'view',
+  },
+  {
+    type: 'function',
+    name: 'onboardingFeeToken',
+    inputs: [],
+    outputs: [{ name: '', type: 'address', internalType: 'address' }],
+    stateMutability: 'view',
+  },
+  {
+    type: 'function',
+    name: 'onboardingFee',
+    inputs: [],
+    outputs: [{ name: '', type: 'uint256', internalType: 'uint256' }],
     stateMutability: 'view',
   },
   {
@@ -220,6 +236,16 @@ export const SPLITTER_FACTORY_ABI = [
   },
   {
     type: 'function',
+    name: 'setOnboardingFee',
+    inputs: [
+      { name: 'token', type: 'address', internalType: 'address' },
+      { name: 'amount', type: 'uint256', internalType: 'uint256' },
+    ],
+    outputs: [],
+    stateMutability: 'nonpayable',
+  },
+  {
+    type: 'function',
     name: 'owner',
     inputs: [],
     outputs: [{ name: '', type: 'address', internalType: 'address' }],
@@ -270,6 +296,28 @@ export const SPLITTER_FACTORY_ABI = [
   },
   {
     type: 'event',
+    name: 'OnboardingFeeUpdated',
+    inputs: [
+      { name: 'previousToken', type: 'address', indexed: false, internalType: 'address' },
+      { name: 'previousAmount', type: 'uint256', indexed: false, internalType: 'uint256' },
+      { name: 'newToken', type: 'address', indexed: false, internalType: 'address' },
+      { name: 'newAmount', type: 'uint256', indexed: false, internalType: 'uint256' },
+    ],
+    anonymous: false,
+  },
+  {
+    type: 'event',
+    name: 'OnboardingFeePaid',
+    inputs: [
+      { name: 'seller', type: 'address', indexed: true, internalType: 'address' },
+      { name: 'payer', type: 'address', indexed: true, internalType: 'address' },
+      { name: 'token', type: 'address', indexed: false, internalType: 'address' },
+      { name: 'amount', type: 'uint256', indexed: false, internalType: 'uint256' },
+    ],
+    anonymous: false,
+  },
+  {
+    type: 'event',
     name: 'DistributeSkipped',
     inputs: [
       { name: 'splitter', type: 'address', indexed: true, internalType: 'address' },
@@ -285,6 +333,12 @@ export const SPLITTER_FACTORY_ABI = [
       { name: 'taxBps', type: 'uint16', internalType: 'uint16' },
       { name: 'maxTaxBps', type: 'uint16', internalType: 'uint16' },
     ],
+  },
+  { type: 'error', name: 'FeeTokenRequired', inputs: [] },
+  {
+    type: 'error',
+    name: 'SafeERC20FailedOperation',
+    inputs: [{ name: 'token', type: 'address', internalType: 'address' }],
   },
   {
     type: 'error',

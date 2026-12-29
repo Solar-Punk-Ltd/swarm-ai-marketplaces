@@ -178,7 +178,7 @@ that has the details.
 - An archive RPC for Base Sepolia (`ARCHIVE_RPC_URL`), needed by Proof-of-Purchase checks.
 - Funded wallets on Base Sepolia:
   - operator: ETH, to deploy the factory;
-  - seller: ETH, for the agent NFT, splitter clone and metadata;
+  - seller: ETH, for the agent NFT, splitter clone and metadata, plus the onboarding fee token if the marketplace charges one;
   - buyer: USDC, for purchases, and ETH, for `giveFeedback`.
 - Bee node wallet: xBZZ and xDAI. It buys the catalog batch and the marketplace's review batches.
 
@@ -188,7 +188,8 @@ that has the details.
 cp marketplace.config.example.json marketplace.config.json
 ```
 
-Set `treasury`, `taxBps`, optional `factoryOwner`, `acceptedAssets` and `valueFloor`. Leave
+Set `treasury`, `taxBps`, optional `factoryOwner`, `acceptedAssets`, `valueFloor` and optional
+`onboardingFee` (a one-time seller fee: token + amount in base units, `"0"` = none). Leave
 `splitterFactory` / `splitterFactoryDeployBlock` blank: step 2 fills them in.
 
 **2. Deploy the SplitterFactory** (operator, `packages/contracts/README.md` § Deploy)
@@ -217,7 +218,8 @@ Buy a postage batch for the catalog. In `packages/swarm-market-mcp/.env`, set `B
 `MARKETPLACE_SERVICE_URL=http://localhost:3100`. Add the MCP server (stdio) to your MCP client, then
 call `register_agent` with `name`, `description` and `x402` (the URL from step 5). It mints the
 agent NFT, deploys the seller's splitter clone, links it under `agent_splitter` and sets the agent
-wallet. Note the `agentId` and the splitter address (`get_split_contract`).
+wallet. If the marketplace charges an onboarding fee, it approves and pays it from `PRIVATE_KEY`
+(`dryRun: true` shows the amount first). Note the `agentId` and the splitter address (`get_split_contract`).
 
 **5. Start the seller's `x402-swarm-server`** (seller, `packages/x402-swarm-server/README.md`)
 

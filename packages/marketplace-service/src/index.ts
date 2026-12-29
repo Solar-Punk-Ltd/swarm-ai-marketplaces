@@ -86,6 +86,17 @@ async function main(): Promise<void> {
         ]);
         return { treasury: getAddress(treasury), taxBps: Number(taxBps) };
       },
+      onboardingFee: async () => {
+        let amount: bigint;
+        try {
+          amount = (await factory.onboardingFee()) as bigint;
+        } catch {
+          return null; // a factory deployed before the fee existed has no getter: no fee
+        }
+        if (amount === 0n) return null;
+        const asset = getAddress((await factory.onboardingFeeToken()) as string);
+        return { asset, amount };
+      },
       splitterCreated: async (from, to) => {
         const logs = await queryFilterChunked(
           factory,
@@ -149,6 +160,20 @@ async function main(): Promise<void> {
         'script with the factory owner key to apply it (it affects new clones only).',
     );
   }
+  const desiredFee = config.desiredTerms.onboardingFee;
+  const liveFee = watcher.onboardingFee;
+  const feeText = (fee: { asset: string; amount: bigint } | null | undefined) =>
+    fee ? `${fee.amount} of ${fee.asset}` : 'no fee';
+  if (
+    (desiredFee?.amount ?? 0n) !== (liveFee?.amount ?? 0n) ||
+    (desiredFee && liveFee && getAddress(desiredFee.asset) !== liveFee.asset)
+  ) {
+    console.warn(
+      `The factory charges ${feeText(liveFee)} for onboarding but the marketplace config asks for ` +
+        `${feeText(desiredFee)}. Run the contracts SyncTerms script with the factory owner key to ` +
+        'apply it (it affects new clones only).',
+    );
+  }
   watcher.start();
 
   const app = express();
@@ -166,7 +191,9 @@ async function main(): Promise<void> {
   );
   app.get(
     '/v1/marketplace/config',
-    configHandler(() => publicMarketplaceConfig(reviewConfig, config, watcher.factoryTerms!)),
+    configHandler(() =>
+      publicMarketplaceConfig(reviewConfig, config, watcher.factoryTerms!, watcher.onboardingFee),
+    ),
   );
   app.post(
     '/v1/reviews/envelopes',
