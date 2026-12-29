@@ -16,6 +16,7 @@ import {
   verifyReview,
   type ReviewMarketplaceConfig,
 } from '@solarpunk/erc8004-adapter';
+import { BatchTopUpJob } from './batch-topup.js';
 import { BatchManager } from './batches.js';
 import { loadConfig } from './config.js';
 import { readOnlyCors } from './cors.js';
@@ -24,7 +25,12 @@ import { envelopesHandler } from './envelopes.js';
 import { IndexStore } from './index-store.js';
 import { ReviewIndexer } from './indexer.js';
 import { MarketplaceWatcher } from './marketplace-watcher.js';
-import { reputationHandler, reviewFileHandler, reviewsHandler } from './reputation.js';
+import {
+  reputationHandler,
+  reviewFileHandler,
+  reviewsHandler,
+  sellerReputation,
+} from './reputation.js';
 import { configHandler, publicMarketplaceConfig, publicReviewConfig } from './reviews-config.js';
 
 // Only decoded event logs carry args; a log the ABI can't decode is skipped.
@@ -211,8 +217,8 @@ async function main(): Promise<void> {
     }),
   );
 
-  if (config.indexer.enabled) {
-    const indexStore = new IndexStore(config.dbPath);
+  const indexStore = config.indexer.enabled ? new IndexStore(config.dbPath) : null;
+  if (indexStore) {
     let startBlock = config.indexer.startBlock;
     if (startBlock === undefined && indexStore.getCheckpoint() === null) {
       startBlock = Math.max(0, (await provider.getBlockNumber()) - RECENT_BLOCK_COUNT);
@@ -255,6 +261,27 @@ async function main(): Promise<void> {
       reviewFileHandler(indexStore),
     );
     indexer.start();
+  }
+
+  const { topUp } = config.reviewBatch;
+  if (topUp.policy !== 'none') {
+    const topUpJob = new BatchTopUpJob(
+      {
+        bee,
+        store,
+        reputation: indexStore
+          ? (agentId) => sellerReputation(indexStore, agentId, config.score)
+          : undefined,
+        log: (message) => console.log(`[top-up] ${message}`),
+      },
+      topUp,
+    );
+    console.log(
+      `Review batch top-ups: policy "${topUp.policy}", every ${topUp.checkHours}h, ` +
+        `+${topUp.extendDays} days when under ${topUp.thresholdDays} days` +
+        (topUp.policy === 'reputation' ? `, rules ${JSON.stringify(topUp.rules)}` : ''),
+    );
+    topUpJob.start();
   }
 
   app.listen(config.port, () => {

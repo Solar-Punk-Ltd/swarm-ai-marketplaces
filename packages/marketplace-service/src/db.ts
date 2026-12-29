@@ -2,7 +2,8 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import Database from 'better-sqlite3';
 
-export type BatchStatus = 'pending' | 'usable' | 'failed';
+// expired: the batch ran out (not topped up); the seller's next review buys a new one.
+export type BatchStatus = 'pending' | 'usable' | 'failed' | 'expired';
 
 export interface BatchRow {
   agentId: string;
@@ -10,6 +11,7 @@ export interface BatchRow {
   status: BatchStatus;
   error: string | null;
   updatedAt: string;
+  toppedUpAt: string | null; // last automatic extension (batch-topup.ts)
 }
 
 export interface SplitterTerms {
@@ -20,6 +22,26 @@ export interface SplitterTerms {
 export type ReserveResult =
   | { ok: true; issued: number }
   | { ok: false; reason: 'quota_exceeded' | 'other_client'; issued: number };
+
+const BATCH_COLUMNS = 'agent_id, batch_id, status, error, updated_at, topped_up_at';
+
+interface BatchDbRow {
+  agent_id: string;
+  batch_id: string | null;
+  status: BatchStatus;
+  error: string | null;
+  updated_at: string;
+  topped_up_at: string | null;
+}
+
+const toBatchRow = (row: BatchDbRow): BatchRow => ({
+  agentId: row.agent_id,
+  batchId: row.batch_id,
+  status: row.status,
+  error: row.error,
+  updatedAt: row.updated_at,
+  toppedUpAt: row.topped_up_at,
+});
 
 // Local store for the review-storage subsidy: one postage batch per seller, and per purchase how
 // many envelopes have been issued (the per-purchase cap) plus a log of what was stamped.
@@ -35,8 +57,9 @@ export class Store {
         agent_id   TEXT PRIMARY KEY,
         batch_id   TEXT,
         status     TEXT NOT NULL,
-        error      TEXT,
-        updated_at TEXT NOT NULL
+        error        TEXT,
+        updated_at   TEXT NOT NULL,
+        topped_up_at TEXT
       );
       CREATE TABLE IF NOT EXISTS purchase_requests (
         tx_hash          TEXT PRIMARY KEY,
@@ -62,30 +85,45 @@ export class Store {
         value INTEGER NOT NULL
       );
     `);
+
+    // Databases from before automatic top-ups.
+    const columns = this.db.prepare('PRAGMA table_info(seller_batches)').all() as {
+      name: string;
+    }[];
+    if (!columns.some((c) => c.name === 'topped_up_at')) {
+      this.db.exec('ALTER TABLE seller_batches ADD COLUMN topped_up_at TEXT');
+    }
   }
 
   getBatch(agentId: string): BatchRow | null {
     const row = this.db
-      .prepare(
-        'SELECT agent_id, batch_id, status, error, updated_at FROM seller_batches WHERE agent_id = ?',
-      )
-      .get(agentId) as
-      | {
-          agent_id: string;
-          batch_id: string | null;
-          status: BatchStatus;
-          error: string | null;
-          updated_at: string;
-        }
-      | undefined;
-    if (!row) return null;
-    return {
-      agentId: row.agent_id,
-      batchId: row.batch_id,
-      status: row.status,
-      error: row.error,
-      updatedAt: row.updated_at,
-    };
+      .prepare(`SELECT ${BATCH_COLUMNS} FROM seller_batches WHERE agent_id = ?`)
+      .get(agentId) as BatchDbRow | undefined;
+    return row ? toBatchRow(row) : null;
+  }
+
+  /** Every seller batch that is in use (the top-up job's work list). */
+  usableBatches(): BatchRow[] {
+    const rows = this.db
+      .prepare(`SELECT ${BATCH_COLUMNS} FROM seller_batches WHERE status = 'usable'`)
+      .all() as BatchDbRow[];
+    return rows.map(toBatchRow);
+  }
+
+  /** Records a top-up attempt: success stamps `topped_up_at`, failure keeps the error. */
+  recordTopUp(agentId: string, error: string | null): void {
+    const now = new Date().toISOString();
+    if (error === null) {
+      this.db
+        .prepare(
+          'UPDATE seller_batches SET topped_up_at = ?, error = NULL, updated_at = ? WHERE agent_id = ?',
+        )
+        .run(now, now, agentId);
+    } else {
+      this.db
+        .prepare('UPDATE seller_batches SET error = ?, updated_at = ? WHERE agent_id = ?')
+        .run(error, now, agentId);
+    }
   }
 
   setBatch(
@@ -100,7 +138,8 @@ export class Store {
          VALUES (?, ?, ?, ?, ?)
          ON CONFLICT(agent_id) DO UPDATE SET
            batch_id = excluded.batch_id, status = excluded.status,
-           error = excluded.error, updated_at = excluded.updated_at`,
+           error = excluded.error, updated_at = excluded.updated_at,
+           topped_up_at = CASE WHEN excluded.status = 'pending' THEN NULL ELSE topped_up_at END`,
       )
       .run(agentId, batchId, status, error, new Date().toISOString());
   }

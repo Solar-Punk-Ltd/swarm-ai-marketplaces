@@ -4,6 +4,7 @@ import { getAddress, isAddress } from 'ethers';
 import {
   readMarketplaceConfig,
   type BatchProvisioning,
+  type BatchTopUp,
   type MarketplaceConfig,
   type OnboardingFee,
 } from './marketplace-config.js';
@@ -37,12 +38,13 @@ export interface ServiceConfig {
   logRangeMax: number;
   beeApiUrl: string;
   // Per-seller review batch: bought on the seller's first review, or when the agent links a
-  // splitter of this marketplace ("registration").
+  // splitter of this marketplace ("registration"); extended before expiry per `topUp`.
   reviewBatch: {
     provisioning: BatchProvisioning;
     sizeMb: number;
     ttlDays: number;
     retryAfterSeconds: number;
+    topUp: BatchTopUp;
   };
   dbPath: string;
   // Origins allowed to read the GET endpoints from a browser; ['*'] = any (the data is public).
@@ -186,6 +188,13 @@ export function loadConfig(): ServiceConfig {
       ttlDays: envNumber('REVIEW_BATCH_TTL_DAYS') ?? file?.reviewBatch.ttlDays ?? 30,
       retryAfterSeconds:
         envNumber('BATCH_RETRY_AFTER_SECONDS') ?? file?.reviewBatch.retryAfterSeconds ?? 60,
+      topUp: file?.reviewBatch.topUp ?? {
+        policy: 'none',
+        thresholdDays: 14,
+        extendDays: 30,
+        checkHours: 24,
+        rules: {},
+      },
     },
     dbPath: process.env.DB_PATH ?? './data/marketplace.db',
     corsAllowedOrigins: list(process.env.CORS_ALLOWED_ORIGINS ?? '*'),

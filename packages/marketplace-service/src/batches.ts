@@ -15,7 +15,8 @@ export type BatchLookup = { batchId: string } | { retryAfter: number };
  * Batches are immutable: a mutable batch overwrites old chunks once full, which would break older
  * reviews' feed indexes. A new batch takes several blocks to become usable, so the purchase runs
  * in the background and callers get `retryAfter` until it is. The batch key is the Bee node's
- * own: sellers never get a write path to it.
+ * own: sellers never get a write path to it. Extending batches before they expire is
+ * `batch-topup.ts`.
  */
 export class BatchManager {
   private readonly inflight = new Map<string, Promise<void>>();
@@ -43,7 +44,8 @@ export class BatchManager {
       return this.retry();
     }
 
-    // No batch yet, a failed purchase, or a purchase interrupted by a restart: (re)start it.
+    // No batch yet, a failed purchase, an expired batch (not topped up), or a purchase interrupted
+    // by a restart: (re)start it.
     if (!this.inflight.has(key)) this.startPurchase(key);
     return this.retry();
   }

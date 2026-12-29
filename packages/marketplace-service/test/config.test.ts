@@ -81,7 +81,41 @@ describe('parseMarketplaceConfig', () => {
       sizeMb: 2,
       ttlDays: 30,
       retryAfterSeconds: 60,
+      topUp: { policy: 'none', thresholdDays: 14, extendDays: 30, checkHours: 24, rules: {} },
     });
+  });
+
+  it('reads the batch top-up policy', () => {
+    const config = parseMarketplaceConfig({
+      ...fileBody,
+      reviewBatch: {
+        topUp: {
+          policy: 'reputation',
+          thresholdDays: 7,
+          rules: { minScore: 3.5, minPopValidCount: 2 },
+        },
+      },
+    });
+    expect(config.reviewBatch.topUp).toEqual({
+      policy: 'reputation',
+      thresholdDays: 7,
+      extendDays: 30,
+      checkHours: 24,
+      rules: { minScore: 3.5, minPopValidCount: 2, activeWithinDays: undefined },
+    });
+    expect(
+      parseMarketplaceConfig({ ...fileBody, reviewBatch: { topUp: { policy: 'all' } } }).reviewBatch
+        .topUp.policy,
+    ).toBe('all');
+  });
+
+  it('rejects a bad top-up policy', () => {
+    const topUp = (value: unknown) => () =>
+      parseMarketplaceConfig({ ...fileBody, reviewBatch: { topUp: value } });
+    expect(topUp({ policy: 'some' })).toThrow('reviewBatch.topUp.policy');
+    expect(topUp({ policy: 'reputation' })).toThrow('reviewBatch.topUp.rules');
+    expect(topUp({ policy: 'all', extendDays: 0 })).toThrow('reviewBatch.topUp.extendDays');
+    expect(topUp({ policy: 'reputation', rules: { minScore: 'high' } })).toThrow('minScore');
   });
 
   it('reads the onboarding fee; blank or "0" means none', () => {
@@ -176,6 +210,7 @@ describe('loadConfig', () => {
     expect(config.splitterFactory).toBe(factory);
     expect(config.splitterFactoryDeployBlock).toBeUndefined();
     expect(config.reviewBatch.provisioning).toBe('first_review');
+    expect(config.reviewBatch.topUp.policy).toBe('none');
   });
 
   it('requires the factory and accepted assets — no marketplace value has a default', () => {

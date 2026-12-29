@@ -91,4 +91,11 @@ pnpm --filter @solarpunk/marketplace-service test
 ```
 
 The Bee node's wallet must hold xBZZ and xDAI: the first review of each seller buys that seller's
-immutable batch (`REVIEW_BATCH_SIZE_MB`, `REVIEW_BATCH_TTL_DAYS`). Top-ups are manual for now.
+immutable batch (`reviewBatch.sizeMb` / `ttlDays` in the marketplace config).
+
+**Top-ups** (`reviewBatch.topUp`, `src/batch-topup.ts`): every `checkHours` the service extends each
+seller batch whose remaining TTL is under `thresholdDays` by `extendDays`, paid from the Bee wallet.
+`policy` picks whose: `"none"` (default, no top-ups), `"all"`, or `"reputation"` — only sellers
+meeting every set rule (`minScore` on the score scale, `minPopValidCount`, `activeWithinDays` since
+the newest counted review; needs the indexer). Other batches expire with their reviews; the
+seller's next review buys a new batch. Capacity (dilution) stays manual.

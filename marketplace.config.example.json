@@ -23,6 +23,13 @@
     "provisioning": "first_review",
     "sizeMb": 1,
     "ttlDays": 30,
-    "retryAfterSeconds": 60
+    "retryAfterSeconds": 60,
+    "topUp": {
+      "policy": "none",
+      "thresholdDays": 14,
+      "extendDays": 30,
+      "checkHours": 24,
+      "rules": { "minScore": 0, "minPopValidCount": 1, "activeWithinDays": 180 }
+    }
   }
 }

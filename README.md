@@ -180,7 +180,7 @@ that has the details.
   - operator: ETH, to deploy the factory;
   - seller: ETH, for the agent NFT, splitter clone and metadata, plus the onboarding fee token if the marketplace charges one;
   - buyer: USDC, for purchases, and ETH, for `giveFeedback`.
-- Bee node wallet: xBZZ and xDAI. It buys the catalog batch and the marketplace's review batches.
+- Bee node wallet: xBZZ and xDAI. It buys the catalog batch and the marketplace's review batches, and pays their top-ups.
 
 **1. Marketplace config** (operator)
 
@@ -189,7 +189,10 @@ cp marketplace.config.example.json marketplace.config.json
 ```
 
 Set `treasury`, `taxBps`, optional `factoryOwner`, `acceptedAssets`, `valueFloor` and optional
-`onboardingFee` (a one-time seller fee: token + amount in base units, `"0"` = none). Leave
+`onboardingFee` (a one-time seller fee: token + amount in base units, `"0"` = none). Choose
+`reviewBatch.topUp.policy`: `"none"` (review batches expire after `ttlDays`), `"all"` (the
+service extends every seller's batch before it expires) or `"reputation"` (only sellers meeting
+`rules`: `minScore`, `minPopValidCount`, `activeWithinDays`). Leave
 `splitterFactory` / `splitterFactoryDeployBlock` blank: step 2 fills them in.
 
 **2. Deploy the SplitterFactory** (operator, `packages/contracts/README.md` § Deploy)

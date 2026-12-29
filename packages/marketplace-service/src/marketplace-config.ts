@@ -3,6 +3,19 @@ import { getAddress, isAddress } from 'ethers';
 
 export type BatchProvisioning = 'first_review' | 'registration';
 
+/** Which seller review batches are extended before expiry: none, all, or those meeting `rules`. */
+export type TopUpPolicy = 'none' | 'all' | 'reputation';
+
+/** Automatic extension of seller review batches, paid from the Bee node wallet (xBZZ). */
+export interface BatchTopUp {
+  policy: TopUpPolicy;
+  thresholdDays: number; // extend when the remaining TTL drops below this
+  extendDays: number; // added to the TTL per top-up
+  checkHours: number; // how often the batches are checked
+  // "reputation" only: a batch is extended when every rule that is set holds.
+  rules: { minScore?: number; minPopValidCount?: number; activeWithinDays?: number };
+}
+
 /** One-time fee a seller pays when their splitter clone is created (base units of `asset`). */
 export interface OnboardingFee {
   asset: string;
@@ -40,6 +53,7 @@ export interface MarketplaceConfig {
     sizeMb: number;
     ttlDays: number;
     retryAfterSeconds: number;
+    topUp: BatchTopUp;
   };
 }
 
@@ -142,6 +156,29 @@ export function parseMarketplaceConfig(
     fail('reviewBatch.provisioning', 'must be "first_review" or "registration"');
   }
 
+  const topUp = obj(batch.topUp ?? {}, 'reviewBatch.topUp');
+  const policy = topUp.policy ?? 'none';
+  if (policy !== 'none' && policy !== 'all' && policy !== 'reputation') {
+    fail('reviewBatch.topUp.policy', 'must be "none", "all" or "reputation"');
+  }
+  const positive = (value: unknown, field: string, fallback: number): number => {
+    const n = int(value, field, fallback);
+    return n > 0 ? n : fail(field, 'must be at least 1');
+  };
+  const rules = obj(topUp.rules ?? {}, 'reviewBatch.topUp.rules');
+  const minScore = rules.minScore;
+  if (minScore !== undefined && (typeof minScore !== 'number' || !Number.isFinite(minScore))) {
+    fail('reviewBatch.topUp.rules.minScore', 'must be a number on the score scale');
+  }
+  const parsedRules = {
+    minScore: minScore as number | undefined,
+    minPopValidCount: optInt(rules.minPopValidCount, 'reviewBatch.topUp.rules.minPopValidCount'),
+    activeWithinDays: optInt(rules.activeWithinDays, 'reviewBatch.topUp.rules.activeWithinDays'),
+  };
+  if (policy === 'reputation' && Object.values(parsedRules).every((v) => v === undefined)) {
+    fail('reviewBatch.topUp.rules', 'needs at least one rule for the "reputation" policy');
+  }
+
   return {
     network: network as string,
     treasury: optAddress(root.treasury, 'treasury'),
@@ -178,6 +215,13 @@ export function parseMarketplaceConfig(
       sizeMb: int(batch.sizeMb, 'reviewBatch.sizeMb', 1),
       ttlDays: int(batch.ttlDays, 'reviewBatch.ttlDays', 30),
       retryAfterSeconds: int(batch.retryAfterSeconds, 'reviewBatch.retryAfterSeconds', 60),
+      topUp: {
+        policy: policy as TopUpPolicy,
+        thresholdDays: positive(topUp.thresholdDays, 'reviewBatch.topUp.thresholdDays', 14),
+        extendDays: positive(topUp.extendDays, 'reviewBatch.topUp.extendDays', 30),
+        checkHours: positive(topUp.checkHours, 'reviewBatch.topUp.checkHours', 24),
+        rules: parsedRules,
+      },
     },
   };
 }
