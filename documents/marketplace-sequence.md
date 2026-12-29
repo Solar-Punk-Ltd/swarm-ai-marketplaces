@@ -1,6 +1,6 @@
 # Marketplace flow — end to end (incl. reputation)
 
-Covers setup, seller onboarding, discovery, purchase, payout, review and indexing. All steps are built, including the optional UI (Phase 6): `marketplace-ui` shows reputation on seller cards and `erc8004-dashboard` on agent cards.
+Covers setup, seller onboarding, discovery, purchase, payout, review, indexing and review batch top-ups. All steps are built, including the optional UI (Phase 6): `marketplace-ui` shows reputation on seller cards and `erc8004-dashboard` on agent cards.
 
 ```mermaid
 sequenceDiagram
@@ -80,8 +80,8 @@ sequenceDiagram
     OP->>CH: verifyPoP (7 rules)
     OP->>CH: NewFeedback(agentId, clientAddress) from settlement block, paged<br/>→ drop revoked → fetch → txHash already anchored?
     OP->>OP: Refuse if requester ≠ payer or a non-revoked review from the payer is anchored<br/>· idempotent per buyer + txHash · cap maxEnvelopesPerPurchase
-    alt Seller has no usable batch yet
-        OP->>SW: buyStorage: immutable batch for seller<br/>(REVIEW_BATCH_SIZE_MB / REVIEW_BATCH_TTL_DAYS, async)
+    alt Seller has no usable batch yet (none bought, or expired)
+        OP->>SW: buyStorage: immutable batch for seller<br/>(reviewBatch.sizeMb / ttlDays, async)
         OP-->>BA: 503 batch_unavailable { retryAfter } + Retry-After header
         BA->>OP: Retry signed request after retryAfter
     end
@@ -109,4 +109,17 @@ sequenceDiagram
     BA->>CH: revokeFeedback(agentId, feedbackIndex)
     CH-->>OP: FeedbackRevoked → drop from score
     Note over BA,OP: Purchase is free again: submit_review with the same txHash<br/>publishes a replacement (edit), within maxEnvelopesPerPurchase
+
+    Note over OP,CH: 9. Review batch top-ups (reviewBatch.topUp, policy ≠ "none")
+    loop Every checkHours, per seller batch in use
+        OP->>SW: getPostageBatch → remaining TTL
+        alt Batch gone (expired)
+            OP->>OP: Mark expired · the seller's next review buys a new batch (step 6)
+        else TTL under thresholdDays
+            opt policy "reputation"
+                OP->>OP: Seller's reputation from the indexer: minScore, minPopValidCount,<br/>activeWithinDays · rule unmet → skip, batch left to expire with its reviews
+            end
+            OP->>SW: extendStorageDuration(batch, extendDays) · paid from the Bee wallet (xBZZ)<br/>· failure logged, retried next tick
+        end
+    end
 ```
