@@ -14,13 +14,16 @@ sequenceDiagram
     participant CH as Base Sepolia<br/>(IdentityRegistry, ReputationRegistry,<br/>SplitterFactory / splitter, USDC)
 
     Note over OP,CH: 1. Marketplace setup
-    OP->>CH: Deploy SplitterFactory(owner, treasury, defaultTaxBps)
+    OP->>CH: Deploy SplitterFactory(owner, treasury, defaultTaxBps,<br/>onboardingFeeToken, onboardingFee) · fee 0 = none
     OP->>OP: Run marketplace-service · fund Bee wallet (xBZZ) for review batches
 
     Note over OP,CH: 2. Seller onboarding
     SA->>SW: Upload Agent Card (feed, BEE_FEED_PK)
     SA->>CH: IdentityRegistry.register(agentURI) → agentId
-    SA->>CH: SplitterFactory.createSplitter(seller) → splitter clone
+    opt Factory charges an onboarding fee
+        SA->>CH: feeToken.approve(SplitterFactory, onboardingFee)
+    end
+    SA->>CH: SplitterFactory.createSplitter(seller) → splitter clone<br/>(new clone only: fee pulled from caller to treasury)
     SA->>CH: setMetadata(agentId, "agent_splitter", splitter)
     opt Seller (payout address) is not the NFT owner
         SA->>CH: setAgentWallet(agentId, seller, deadline, sig)<br/>sig = seller's EIP-712 AgentWalletSet consent (AGENT_PAYMENT_PK or pre-signed, ≤ 5 min)<br/>— PoP counts a sale only if the splitter's seller is the owner or agent wallet
