@@ -1,8 +1,15 @@
 import 'dotenv/config';
+import { resolve } from 'node:path';
 import { getAddress, isAddress } from 'ethers';
+import {
+  readMarketplaceConfig,
+  type BatchProvisioning,
+  type MarketplaceConfig,
+} from './marketplace-config.js';
 
 // Everything marketplace-specific comes from here — the repo is a framework for many
-// marketplaces, so no marketplace value is hardcoded in the service logic.
+// marketplaces, so no marketplace value is hardcoded in the service logic. Marketplace values live
+// in marketplace.config.json (MARKETPLACE_CONFIG); this instance's own settings live in env.
 export interface ServiceConfig {
   port: number;
   network: string; // CAIP-2, e.g. "eip155:84532"
@@ -15,8 +22,11 @@ export interface ServiceConfig {
   identityRegistry?: string; // overrides the adapter default
   reputationRegistry?: string; // overrides the adapter default
   splitterFactory: string;
-  // Accepted clone terms. Unset → the factory's current treasury + defaultTaxBps, read at startup.
-  splitterTerms?: { treasury: string; taxBps: number }[];
+  // Start of the SplitterCreated scan that collects every clone's terms. Unset → only the
+  // factory's current terms are accepted.
+  splitterFactoryDeployBlock?: number;
+  // Terms the config file asks the factory to have (applied on-chain by contracts' SyncTerms).
+  desiredTerms: { treasury?: string; taxBps?: number };
   acceptedAssets: string[];
   valueFloor: { asset: string; amount: bigint }[];
   score: { min: number; max: number; decimals: number };
@@ -25,8 +35,14 @@ export interface ServiceConfig {
   requestMaxAgeSeconds: number;
   logRangeMax: number;
   beeApiUrl: string;
-  // Per-seller review batch, bought on the seller's first review.
-  reviewBatch: { sizeMb: number; ttlDays: number; retryAfterSeconds: number };
+  // Per-seller review batch: bought on the seller's first review, or when the agent links a
+  // splitter of this marketplace ("registration").
+  reviewBatch: {
+    provisioning: BatchProvisioning;
+    sizeMb: number;
+    ttlDays: number;
+    retryAfterSeconds: number;
+  };
   dbPath: string;
   // Origins allowed to read the GET endpoints from a browser; ['*'] = any (the data is public).
   corsAllowedOrigins: string[];
@@ -43,15 +59,16 @@ export interface ServiceConfig {
   };
 }
 
-function required(name: string): string {
-  const value = process.env[name];
-  if (!value) throw new Error(`Missing required environment variable: ${name}`);
-  return value;
-}
+// Relative to the package directory, where `pnpm --filter` and `npx tsx` run.
+export const DEFAULT_MARKETPLACE_CONFIG = '../../marketplace.config.json';
 
 function int(name: string, fallback: number): number {
+  return envInt(name) ?? fallback;
+}
+
+function envInt(name: string): number | undefined {
   const raw = process.env[name];
-  if (raw === undefined || raw === '') return fallback;
+  if (raw === undefined || raw === '') return undefined;
   const value = Number(raw);
   if (!Number.isInteger(value) || value < 0) {
     throw new Error(`${name} must be a non-negative integer, got "${raw}"`);
@@ -71,18 +88,6 @@ export function parseChainId(caip2: string): bigint {
   return BigInt(match[1]);
 }
 
-// "0xTreasury:500,0xOther:300"
-export function parseSplitterTerms(raw: string): { treasury: string; taxBps: number }[] {
-  return list(raw).map((entry) => {
-    const [treasury, bps] = entry.split(':');
-    const taxBps = Number(bps);
-    if (!Number.isInteger(taxBps) || taxBps < 0 || taxBps > 10_000) {
-      throw new Error(`SPLITTER_TERMS: bad taxBps in "${entry}"`);
-    }
-    return { treasury: address('SPLITTER_TERMS', treasury), taxBps };
-  });
-}
-
 // "0xToken:1000,0xOther:5" — amounts in token base units
 export function parseValueFloor(raw: string): { asset: string; amount: bigint }[] {
   return list(raw).map((entry) => {
@@ -100,49 +105,82 @@ function list(raw: string): string[] {
 }
 
 export function loadConfig(): ServiceConfig {
-  const network = process.env.NETWORK ?? 'eip155:84532';
-  const maxChunksPerRequest = int('MAX_CHUNKS_PER_REQUEST', 16);
-  const score = {
-    min: int('SCORE_MIN', 0),
-    max: int('SCORE_MAX', 100),
-    decimals: int('SCORE_DECIMALS', 0),
+  const path = resolve(process.env.MARKETPLACE_CONFIG || DEFAULT_MARKETPLACE_CONFIG);
+  const file: MarketplaceConfig | null = readMarketplaceConfig(path);
+  if (!file && process.env.MARKETPLACE_CONFIG) {
+    throw new Error(`MARKETPLACE_CONFIG: no file at ${path}`);
+  }
+
+  // Marketplace values used to live in env. Those variables still win over the file, so existing
+  // deployments keep working, but each one is reported so it can be moved into the file.
+  const overridden: string[] = [];
+  const fromEnv = <T>(name: string, parse: (raw: string) => T): T | undefined => {
+    const raw = process.env[name];
+    if (raw === undefined || raw === '') return undefined;
+    overridden.push(name);
+    return parse(raw);
   };
-  if (score.min > score.max) throw new Error('SCORE_MIN must not exceed SCORE_MAX');
-  if (score.decimals > 18) throw new Error('SCORE_DECIMALS must be 0–18 (registry limit)');
+  const envNumber = (name: string) => fromEnv(name, () => envInt(name) as number);
+  const missing = (field: string, envName: string) =>
+    new Error(`Missing ${field} in ${path} (or the deprecated ${envName} env variable)`);
 
-  const acceptedAssets = list(required('ACCEPTED_ASSETS')).map((a) =>
-    address('ACCEPTED_ASSETS', a),
-  );
+  const network = fromEnv('NETWORK', (s) => s) ?? file?.network ?? 'eip155:84532';
+  const splitterFactory =
+    fromEnv('SPLITTER_FACTORY_ADDRESS', (s) => address('SPLITTER_FACTORY_ADDRESS', s)) ??
+    file?.splitterFactory;
+  if (!splitterFactory) throw missing('splitterFactory', 'SPLITTER_FACTORY_ADDRESS');
+  const acceptedAssets =
+    fromEnv('ACCEPTED_ASSETS', (s) => list(s).map((a) => address('ACCEPTED_ASSETS', a))) ??
+    file?.acceptedAssets;
+  if (!acceptedAssets || acceptedAssets.length === 0) {
+    throw missing('acceptedAssets', 'ACCEPTED_ASSETS');
+  }
 
-  return {
+  const score = {
+    min: envNumber('SCORE_MIN') ?? file?.score.min ?? 0,
+    max: envNumber('SCORE_MAX') ?? file?.score.max ?? 100,
+    decimals: envNumber('SCORE_DECIMALS') ?? file?.score.decimals ?? 0,
+  };
+  if (score.min > score.max) throw new Error('score.min (SCORE_MIN) must not exceed score.max');
+  if (score.decimals > 18) throw new Error('score.decimals must be 0–18 (registry limit)');
+
+  const maxChunksPerRequest =
+    envNumber('MAX_CHUNKS_PER_REQUEST') ?? file?.envelopes.maxChunksPerRequest ?? 16;
+
+  const config: ServiceConfig = {
     port: int('PORT', 3100),
     network,
     chainId: parseChainId(network),
     rpcUrl: process.env.RPC_URL ?? 'https://sepolia.base.org',
     archiveRpcUrl: process.env.ARCHIVE_RPC_URL || undefined,
-    erc8004Chain: process.env.ERC8004_CHAIN ?? 'base-sepolia',
-    identityRegistry: process.env.IDENTITY_REGISTRY
-      ? address('IDENTITY_REGISTRY', process.env.IDENTITY_REGISTRY)
-      : undefined,
-    reputationRegistry: process.env.REPUTATION_REGISTRY
-      ? address('REPUTATION_REGISTRY', process.env.REPUTATION_REGISTRY)
-      : undefined,
-    splitterFactory: address('SPLITTER_FACTORY_ADDRESS', required('SPLITTER_FACTORY_ADDRESS')),
-    splitterTerms: process.env.SPLITTER_TERMS
-      ? parseSplitterTerms(process.env.SPLITTER_TERMS)
-      : undefined,
+    erc8004Chain: fromEnv('ERC8004_CHAIN', (s) => s) ?? file?.erc8004.chain ?? 'base-sepolia',
+    identityRegistry:
+      fromEnv('IDENTITY_REGISTRY', (s) => address('IDENTITY_REGISTRY', s)) ??
+      file?.erc8004.identityRegistry,
+    reputationRegistry:
+      fromEnv('REPUTATION_REGISTRY', (s) => address('REPUTATION_REGISTRY', s)) ??
+      file?.erc8004.reputationRegistry,
+    splitterFactory,
+    splitterFactoryDeployBlock: file?.splitterFactoryDeployBlock,
+    desiredTerms: { treasury: file?.treasury, taxBps: file?.taxBps },
     acceptedAssets,
-    valueFloor: process.env.VALUE_FLOOR ? parseValueFloor(process.env.VALUE_FLOOR) : [],
+    valueFloor: fromEnv('VALUE_FLOOR', parseValueFloor) ?? file?.valueFloor ?? [],
     score,
     maxChunksPerRequest,
-    maxEnvelopesPerPurchase: int('MAX_ENVELOPES_PER_PURCHASE', 4 * maxChunksPerRequest),
-    requestMaxAgeSeconds: int('REQUEST_MAX_AGE_SECONDS', 300),
+    maxEnvelopesPerPurchase:
+      envNumber('MAX_ENVELOPES_PER_PURCHASE') ??
+      file?.envelopes.maxEnvelopesPerPurchase ??
+      4 * maxChunksPerRequest,
+    requestMaxAgeSeconds:
+      envNumber('REQUEST_MAX_AGE_SECONDS') ?? file?.envelopes.requestMaxAgeSeconds ?? 300,
     logRangeMax: int('LOG_RANGE_MAX', 200),
     beeApiUrl: process.env.BEE_API_URL ?? 'http://localhost:1633',
     reviewBatch: {
-      sizeMb: int('REVIEW_BATCH_SIZE_MB', 1),
-      ttlDays: int('REVIEW_BATCH_TTL_DAYS', 30),
-      retryAfterSeconds: int('BATCH_RETRY_AFTER_SECONDS', 60),
+      provisioning: file?.reviewBatch.provisioning ?? 'first_review',
+      sizeMb: envNumber('REVIEW_BATCH_SIZE_MB') ?? file?.reviewBatch.sizeMb ?? 1,
+      ttlDays: envNumber('REVIEW_BATCH_TTL_DAYS') ?? file?.reviewBatch.ttlDays ?? 30,
+      retryAfterSeconds:
+        envNumber('BATCH_RETRY_AFTER_SECONDS') ?? file?.reviewBatch.retryAfterSeconds ?? 60,
     },
     dbPath: process.env.DB_PATH ?? './data/marketplace.db',
     corsAllowedOrigins: list(process.env.CORS_ALLOWED_ORIGINS ?? '*'),
@@ -156,4 +194,12 @@ export function loadConfig(): ServiceConfig {
       pollSeconds: int('INDEXER_POLL_SECONDS', 15),
     },
   };
+
+  if (overridden.length > 0) {
+    console.warn(
+      `Deprecated: ${overridden.join(', ')} set in env. Marketplace settings belong in ` +
+        `${path}; the env values override the file for now.`,
+    );
+  }
+  return config;
 }

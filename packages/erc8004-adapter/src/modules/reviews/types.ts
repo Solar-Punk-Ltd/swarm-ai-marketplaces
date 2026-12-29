@@ -96,7 +96,8 @@ export type ReviewFailureReason =
   | 'field_mismatch';
 
 export type ReviewVerification =
-  | { valid: true; review: ReviewDocument; reference: string }
+  /** `bytes`: the review file exactly as fetched — its keccak256 is the on-chain feedbackHash. */
+  | { valid: true; review: ReviewDocument; reference: string; bytes: Uint8Array }
   | { valid: false; reason: ReviewFailureReason; detail?: string };
 
 export interface FeedCoordinates {

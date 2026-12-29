@@ -118,7 +118,8 @@ export interface DeriveGraphInput {
   registry: Registry | undefined;
   agentLinks: AgentLinkIndex;
   history: History;
-  treasury: Address;
+  /** Unknown until the factory has been read, when VITE_TREASURY_ADDRESS is unset. */
+  treasury: Address | undefined;
   period: Period;
   now: number;
 }
@@ -220,11 +221,13 @@ export function deriveGraph(input: DeriveGraphInput): DerivedGraph {
 
   // Treasury, resolved rather than assumed: in a demo config the treasury can legitimately also
   // be a seller's EOA, in which case it is that same participant wearing a second hat.
-  const treasuryId = resolve(treasury);
-  const treasuryNode = ensure(treasuryId, treasury);
-  treasuryNode.roles.add('treasury');
-  if (treasuryNode.roles.size === 1) treasuryNode.label = 'Treasury';
-  alias(treasury, treasuryId);
+  const treasuryId = treasury ? resolve(treasury) : undefined;
+  const treasuryNode = treasury && treasuryId ? ensure(treasuryId, treasury) : undefined;
+  if (treasuryNode && treasuryId) {
+    treasuryNode.roles.add('treasury');
+    if (treasuryNode.roles.size === 1) treasuryNode.label = 'Treasury';
+    alias(treasury, treasuryId);
+  }
 
   const cutoff = periodCutoff(period, now);
   let purchases = 0;
@@ -284,7 +287,7 @@ export function deriveGraph(input: DeriveGraphInput): DerivedGraph {
     if (entry.sellerAmount !== undefined) addVolume(node.paidToSeller, symbol, entry.sellerAmount);
     if (entry.treasuryAmount !== undefined) {
       addVolume(node.paidToTreasury, symbol, entry.treasuryAmount);
-      if (entry.treasuryAmount > 0n && splitterId !== treasuryId) {
+      if (treasuryNode && treasuryId && entry.treasuryAmount > 0n && splitterId !== treasuryId) {
         // The tax really did move between two participants, so it counts as volume on both —
         // otherwise the treasury shows a zero balance sheet while visibly collecting money.
         // `txCount` stays purchases-only, which is what the column claims to be.
@@ -358,6 +361,8 @@ export function graphSignature(
     period,
     bucket,
     registry?.sellers.length ?? -1,
+    // The map's treasury node is the factory's when VITE_TREASURY_ADDRESS is unset.
+    registry?.factory.treasury ?? '',
     agentLinks.bySplitter.size,
     named,
     faced,

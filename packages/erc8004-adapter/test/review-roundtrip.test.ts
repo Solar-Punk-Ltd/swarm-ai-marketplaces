@@ -179,11 +179,12 @@ describe('uploadReviewChunks', () => {
 describe('verifyReview', () => {
   it('accepts an authentic review that matches its on-chain entry', async () => {
     const fake = new FakeBee();
-    const { entry, review, prepared } = await publish(fake, { index: 0n });
+    const { entry, review, prepared, bytes } = await publish(fake, { index: 0n });
     expect(await verifyReview(entry, deps(fake))).toEqual({
       valid: true,
       review,
       reference: prepared.reference,
+      bytes,
     });
   });
 

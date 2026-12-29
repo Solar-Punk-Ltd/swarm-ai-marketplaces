@@ -64,7 +64,8 @@ export interface BuildCatalogItem {
 
 **payTo resolution.** Before staging, each payment entry's `payTo` is resolved to the seller's
 `RevenueSplitter` clone via `src/splitter.ts` (`resolvePayTo`), read from the factory's
-`splitterOf` mapping. With `SPLITTER_FACTORY_ADDRESS` + `AGENT_PAYMENT_ADDRESS` set, `payTo` may be
+`splitterOf` mapping. With `AGENT_PAYMENT_ADDRESS` and a factory (`SPLITTER_FACTORY_ADDRESS`, or
+the one the marketplace service at `MARKETPLACE_SERVICE_URL` publishes) set, `payTo` may be
 omitted and is filled in. Two **hard errors**, not warnings:
 
 - the seller has no clone yet → run `register_agent` first. There is no address to publish;
@@ -258,25 +259,25 @@ The tool throws if any priced item is missing its `actSeed` (the builder enforce
 
 ## Environment variables
 
-| Variable                   | Purpose                                                                             |
-| -------------------------- | ----------------------------------------------------------------------------------- |
-| `BEE_API_URL`              | Bee node endpoint, default `http://localhost:1633`                                  |
-| `BEE_FEED_PK`              | Catalog feed signer private key (cold key)                                          |
-| `ITEM_STATE_FEED_PK`       | Per-item state feed signer private key (hot key) — MUST differ from `BEE_FEED_PK`   |
-| `POSTAGE_BATCH_ID`         | Postage stamp batch ID for uploads                                                  |
-| `RPC_URL`                  | EVM RPC endpoint for `get_agent` reads (default `https://sepolia.base.org`)         |
-| `ERC8004_CHAIN`            | Chain key for the ERC-8004 client (default `base-sepolia`)                          |
-| `SPLITTER_FACTORY_ADDRESS` | `SplitterFactory` address used to resolve a seller's splitter clone                 |
-| `AGENT_PAYMENT_ADDRESS`    | Seller whose clone becomes `payment[].payTo` in `build_catalog`                     |
-| `AGENT_PAYMENT_PK`         | Key of `AGENT_PAYMENT_ADDRESS`; signs the agent-wallet consent in `register_agent`  |
-| `PRIVATE_KEY`              | Signs `register_agent` and `link_split_contract`; must own the agent NFT            |
-| `BUYER_WALLET_PK`          | Buyer: signs purchases, review feeds, `giveFeedback` / `revokeFeedback` (needs gas) |
-| `PAYMENT_RPC_URL`          | Reads the payment token's EIP-712 domain at purchase time                           |
-| `X402_ENDPOINT`            | Fallback x402 base URL for `purchase_catalog_item`                                  |
-| `BUYER_DB_PATH`            | Buyer purchase + review store, default `./data/buyer.db`                            |
-| `MARKETPLACE_SERVICE_URL`  | Marketplace backend: review config, envelopes, (later) indexer                      |
-| `ARCHIVE_RPC_URL`          | Archive node for PoP's past-state reads; falls back to `RPC_URL`                    |
-| `LOG_RANGE_MAX`            | `eth_getLogs` page size (provider block-range cap), default 200                     |
+| Variable                   | Purpose                                                                                       |
+| -------------------------- | --------------------------------------------------------------------------------------------- |
+| `BEE_API_URL`              | Bee node endpoint, default `http://localhost:1633`                                            |
+| `BEE_FEED_PK`              | Catalog feed signer private key (cold key)                                                    |
+| `ITEM_STATE_FEED_PK`       | Per-item state feed signer private key (hot key) — MUST differ from `BEE_FEED_PK`             |
+| `POSTAGE_BATCH_ID`         | Postage stamp batch ID for uploads                                                            |
+| `RPC_URL`                  | EVM RPC endpoint for `get_agent` reads (default `https://sepolia.base.org`)                   |
+| `ERC8004_CHAIN`            | Chain key for the ERC-8004 client (default `base-sepolia`)                                    |
+| `SPLITTER_FACTORY_ADDRESS` | `SplitterFactory` for the seller's clone; blank = the one `MARKETPLACE_SERVICE_URL` publishes |
+| `AGENT_PAYMENT_ADDRESS`    | Seller whose clone becomes `payment[].payTo` in `build_catalog`                               |
+| `AGENT_PAYMENT_PK`         | Key of `AGENT_PAYMENT_ADDRESS`; signs the agent-wallet consent in `register_agent`            |
+| `PRIVATE_KEY`              | Signs `register_agent` and `link_split_contract`; must own the agent NFT                      |
+| `BUYER_WALLET_PK`          | Buyer: signs purchases, review feeds, `giveFeedback` / `revokeFeedback` (needs gas)           |
+| `PAYMENT_RPC_URL`          | Reads the payment token's EIP-712 domain at purchase time                                     |
+| `X402_ENDPOINT`            | Fallback x402 base URL for `purchase_catalog_item`                                            |
+| `BUYER_DB_PATH`            | Buyer purchase + review store, default `./data/buyer.db`                                      |
+| `MARKETPLACE_SERVICE_URL`  | Marketplace backend: review config, envelopes, (later) indexer                                |
+| `ARCHIVE_RPC_URL`          | Archive node for PoP's past-state reads; falls back to `RPC_URL`                              |
+| `LOG_RANGE_MAX`            | `eth_getLogs` page size (provider block-range cap), default 200                               |
 
 ## Package skeleton (match `swarm-mcp`)
 

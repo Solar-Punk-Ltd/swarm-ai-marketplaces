@@ -35,7 +35,7 @@ const CODES: Record<ErrorCode, CodeSpec> = {
   batch_unavailable: { status: 503, retryable: true },
   // The indexer has no checkpoint yet; buyers fall back to reading the chain.
   indexer_unavailable: { status: 503, retryable: true },
-  // No live (anchored, non-revoked) review under that key.
+  // No live (anchored, non-revoked), verified review file under that key.
   review_not_found: { status: 404, retryable: false },
   internal_error: { status: 500, retryable: true },
 };

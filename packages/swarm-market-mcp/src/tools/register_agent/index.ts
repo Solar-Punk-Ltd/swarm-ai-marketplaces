@@ -279,7 +279,16 @@ export async function registerAgent(args: RegisterAgentArgs): Promise<ToolRespon
     factory: null,
   };
 
-  const factory = factoryAddress();
+  // Reading the factory from the marketplace service can fail; after a mint nothing may throw.
+  let factory: `0x${string}` | undefined;
+  let factoryError: string | undefined;
+  if (!args.skipSplitter) {
+    try {
+      factory = await factoryAddress();
+    } catch (err) {
+      factoryError = getErrorMessage(err);
+    }
+  }
   let resolvedSeller: string | null = null;
   try {
     resolvedSeller = args.seller
@@ -291,10 +300,14 @@ export async function registerAgent(args: RegisterAgentArgs): Promise<ToolRespon
 
   if (args.skipSplitter) {
     splitter.status = 'skipped';
+  } else if (factoryError) {
+    splitter.status = 'failed';
+    splitter.error = factoryError;
+    warnings.push(`Splitter resolution failed: ${factoryError}`);
   } else if (!factory || !resolvedSeller) {
     splitter.status = 'unconfigured';
     warnings.push(
-      'SPLITTER_FACTORY_ADDRESS is unset, so no revenue splitter was resolved. Listings will ' +
+      'No splitter factory is configured (SPLITTER_FACTORY_ADDRESS or MARKETPLACE_SERVICE_URL), so no revenue splitter was resolved. Listings will ' +
         'have to name a payTo explicitly, and such sales are untaxed and earn no ' +
         'Proof-of-Purchase.',
     );

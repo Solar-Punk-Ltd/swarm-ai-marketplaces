@@ -73,7 +73,7 @@ export async function verifyReview(
   const mismatch = findFieldMismatch(review, entry, deps.config);
   if (mismatch) return { valid: false, reason: 'field_mismatch', detail: mismatch };
 
-  return { valid: true, review, reference };
+  return { valid: true, review, reference, bytes };
 }
 
 /** The JSON must say what the chain says. Scores always use the on-chain value. */

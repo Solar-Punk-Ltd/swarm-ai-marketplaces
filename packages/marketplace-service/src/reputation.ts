@@ -1,5 +1,4 @@
 import type { Request, RequestHandler, Response } from 'express';
-import type { ProofOfPayment } from '@solarpunk/erc8004-adapter';
 import type { IndexedReview, IndexStore } from './index-store.js';
 import { ServiceError, sendError } from './errors.js';
 
@@ -169,77 +168,27 @@ export function reviewsHandler(
   };
 }
 
-/** Where a review is anchored: enough to find and check the entry on any explorer or RPC. */
-export interface ReviewAnchor {
-  chainId: string;
-  reputationRegistry: string;
-}
-
-/** GET /v1/sellers/:agentId/reviews/:clientAddress/:feedbackIndex/proof */
-export interface ReviewProof {
-  review: Pick<SellerReview, 'feedbackIndex' | 'clientAddress' | 'value' | 'status' | 'reason'> & {
-    agentId: string;
-  };
-  /** The giveFeedback entry: it commits to the review file by `feedbackHash`. */
-  anchor: ReviewAnchor & {
-    txHash: string;
-    block: number;
-    feedbackURI: string;
-    feedbackHash: string;
-  };
-  /** As the review file states it (null until the indexer has fetched and hash-checked it). */
-  proofOfPayment: ProofOfPayment | null;
-}
-
 /**
- * One review's evidence for display: its on-chain anchor next to the Proof-of-Purchase from the
- * review file the indexer fetched and matched against `feedbackHash`. A cache answer like the rest;
- * the verdict is the indexer's, and anyone can re-check both halves on-chain.
+ * One live review's file exactly as the indexer fetched it from Swarm — the bytes whose keccak256
+ * is the on-chain `feedbackHash`. Null when the review is unknown or revoked, or its content has
+ * not been fetched and hash-checked yet. A cache: anyone can fetch the same bytes via the
+ * `feedbackURI`.
  */
-export function reviewProof(
+export function reviewFile(
   store: IndexStore,
   agentId: string,
   clientAddress: string,
   feedbackIndex: string,
-  scale: SellerReputation['scale'],
-  anchor: ReviewAnchor,
-): ReviewProof {
+): string | null {
   const client = clientAddress.toLowerCase();
-  const listed = sellerReviews(store, agentId, scale).reviews.find(
-    (r) => r.clientAddress === client && r.feedbackIndex === feedbackIndex,
-  );
-  const stored = store
+  const review = store
     .reviewsFor(agentId)
-    .find((r) => r.clientAddress === client && r.feedbackIndex === feedbackIndex);
-  if (!listed || !stored) {
-    throw new ServiceError('review_not_found', 'No live review of this seller under that key');
-  }
-  return {
-    review: {
-      agentId,
-      feedbackIndex,
-      clientAddress: client,
-      value: listed.value,
-      status: listed.status,
-      reason: listed.reason,
-    },
-    anchor: {
-      ...anchor,
-      txHash: listed.anchorTx,
-      block: listed.anchorBlock,
-      feedbackURI: listed.feedbackURI,
-      feedbackHash: listed.feedbackHash,
-    },
-    proofOfPayment: stored.proofOfPayment,
-  };
+    .find((r) => !r.revoked && r.clientAddress === client && r.feedbackIndex === feedbackIndex);
+  return review?.reviewFile ?? null;
 }
 
-/** GET /v1/sellers/:agentId/reviews/:clientAddress/:feedbackIndex/proof */
-export function reviewProofHandler(
-  store: IndexStore,
-  scale: SellerReputation['scale'],
-  anchor: ReviewAnchor,
-): RequestHandler {
+/** GET /v1/sellers/:agentId/reviews/:clientAddress/:feedbackIndex/file — served byte for byte. */
+export function reviewFileHandler(store: IndexStore): RequestHandler {
   return (req: Request, res: Response) => {
     try {
       const { clientAddress, feedbackIndex } = req.params;
@@ -249,7 +198,15 @@ export function reviewProofHandler(
           'clientAddress must be a 0x address and feedbackIndex a positive integer',
         );
       }
-      res.json(reviewProof(store, agentIdParam(req), clientAddress, feedbackIndex, scale, anchor));
+      const file = reviewFile(store, agentIdParam(req), clientAddress, feedbackIndex);
+      if (file === null) {
+        throw new ServiceError(
+          'review_not_found',
+          'No verified review file for this seller under that key',
+        );
+      }
+      // send(), not json(): re-serializing would change the bytes the hash commits to.
+      res.type('application/json').send(file);
     } catch (err) {
       sendError(res, err);
     }

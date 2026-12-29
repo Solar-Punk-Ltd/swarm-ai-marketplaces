@@ -102,13 +102,34 @@ installed. Regenerate it whenever the Solidity changes.
 
 ## Deploy
 
+The tax terms come from the marketplace config file (`marketplace.config.json` at the repo root,
+copied from `marketplace.config.example.json`): `treasury`, `taxBps` and optional `factoryOwner`.
+
 ```bash
-PRIVATE_KEY=0x... TREASURY_ADDRESS=0x... DEFAULT_TAX_BPS=500 \
+MARKETPLACE_CONFIG=../../marketplace.config.json PRIVATE_KEY=0x... \
   forge script script/Deploy.s.sol:Deploy --rpc-url https://sepolia.base.org --broadcast --verify
 ```
 
-Writes `deployments/<DEPLOYMENT_NAME>.json` (default `base-sepolia`). Copy the factory address into
-`SPLITTER_FACTORY_ADDRESS` (swarm-market-mcp) and record it in `ts/addresses.ts`.
+The script writes the new factory address and its deploy block back into the config file
+(`splitterFactory`, `splitterFactoryDeployBlock`), where `marketplace-service` reads them, and
+also writes `deployments/<DEPLOYMENT_NAME>.json` (default `base-sepolia`). Without
+`MARKETPLACE_CONFIG` it falls back to `TREASURY_ADDRESS` / `DEFAULT_TAX_BPS` / `FACTORY_OWNER` env
+variables and writes only the deployments file. A config file outside the repo root needs its own
+`fs_permissions` entry in `foundry.toml`.
+
+### Changing the tax rate or treasury
+
+Edit `taxBps` / `treasury` in the config file, then apply them with the factory owner key:
+
+```bash
+MARKETPLACE_CONFIG=../../marketplace.config.json PRIVATE_KEY=0x<owner> \
+  forge script script/SyncTerms.s.sol:SyncTerms --rpc-url https://sepolia.base.org --broadcast
+```
+
+It only sends the setters whose value differs. Terms are frozen per clone, so only sellers who
+create their clone afterwards get the new terms. `marketplace-service` keeps accepting every
+earlier clone's terms (it collects them from `SplitterCreated` since `splitterFactoryDeployBlock`)
+and warns at startup while the file and the factory disagree.
 
 ## TypeScript SDK
 

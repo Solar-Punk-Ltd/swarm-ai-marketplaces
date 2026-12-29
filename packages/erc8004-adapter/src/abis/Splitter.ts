@@ -9,4 +9,5 @@ export const SPLITTER_FACTORY_ABI = [
   'function splitterOf(address seller) external view returns (address)',
   'function treasury() external view returns (address)',
   'function defaultTaxBps() external view returns (uint16)',
+  'event SplitterCreated(address indexed seller, address indexed splitter, address treasury, uint16 taxBps)',
 ] as const;

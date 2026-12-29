@@ -368,11 +368,11 @@ Design: repo-root `CLAUDE.md` and `documents/data-enriched-marketplaces.md` Step
 - **The reviews themselves fold under the ledger** (`SellerReviews`, from
   `GET /v1/sellers/:agentId/reviews`): score, counted / verifying / not counted (with the reason on
   hover), buyer, time, comment, and two links — **on-chain proof**, which opens
-  `JsonDocumentDialog` on the service's `/proof` document (the `giveFeedback` anchor next to the
-  review's Proof-of-Purchase; the link's own href is the explorer page of that transaction, for
-  modified clicks), and **purchase** (the settlement its PoP cites, on the explorer). The proof comes
-  from the service, not a Swarm gateway: review files are usually uploaded through a local Bee and a
-  public gateway serves only allowlisted hashes. Like a
+  `JsonDocumentDialog` on the review file (the service's `/file`: the exact JSON whose `keccak256`
+  the `giveFeedback` transaction anchored, Proof-of-Purchase included; the link's own href is the
+  explorer page of that transaction, for modified clicks), and **purchase** (the settlement its PoP
+  cites, on the explorer). The file comes from the service, not a Swarm gateway: review files are
+  usually uploaded through a local Bee and a public gateway serves only allowlisted hashes. Like a
   catalog document it is fetched on demand: when opened, and again when the context's reputation
   shows a new, revoked or newly verified review. It never polls on its own. Comments are third-party
   text: rendered as text, wrapped inside the card, never as HTML.
@@ -928,27 +928,28 @@ splitter row filters on it (native entries are dropped entirely).
 All are Vite build-time vars and **must** carry the `VITE_` prefix — Vite exposes nothing else to
 the browser. All values here are public; there is no secret in this package.
 
-| Variable                            | Required | Default                    | Purpose                                                            |
-| ----------------------------------- | -------- | -------------------------- | ------------------------------------------------------------------ |
-| `VITE_TREASURY_ADDRESS`             | yes      | —                          | Marketplace treasury shown in the Treasury section                 |
-| `VITE_SPLITTER_FACTORY_ADDRESS`     | yes      | —                          | `SplitterFactory` to enumerate                                     |
-| `VITE_CHAIN_ID`                     | no       | `84532`                    | Base Sepolia. Selects the viem chain and the currency config       |
-| `VITE_RPC_URL`                      | no       | `https://sepolia.base.org` | **Required in practice** — the public node rate-limits             |
-| `VITE_REFRESH_INTERVAL_MS`          | no       | `5000`                     | Balance poll interval                                              |
-| `VITE_IDENTITY_REGISTRY_ADDRESS`    | no       | known per chain            | ERC-8004 registry, for labelling rows with their agent             |
-| `VITE_IDENTITY_REGISTRY_FROM_BLOCK` | no       | registry deploy block      | Start of the `agent_splitter` log sweep                            |
-| `VITE_LOG_CHUNK_BLOCKS`             | no       | `500000`                   | Blocks per `eth_getLogs` call; lower it if the index is partial    |
-| `VITE_SHOW_DEMO_FLOW`               | no       | `false`                    | Enables `/claim-wallet` (alias `/devcon`). `"true"`/`"false"` only |
-| `VITE_DEMO_FLOW_BASE_URL`           | no       | `window.location.origin`   | Base URL the demo QR encodes; only read when the flag is on        |
-| `VITE_DEVCON_API_URL`               | no       | —                          | `agent-orchestration-api` base URL for `/claim-wallet`             |
+| Variable                            | Required | Default                    | Purpose                                                                        |
+| ----------------------------------- | -------- | -------------------------- | ------------------------------------------------------------------------------ |
+| `VITE_TREASURY_ADDRESS`             | no       | factory `treasury()`       | Treasury shown in the Treasury section; override only to watch another address |
+| `VITE_SPLITTER_FACTORY_ADDRESS`     | yes      | —                          | `SplitterFactory` to enumerate                                                 |
+| `VITE_CHAIN_ID`                     | no       | `84532`                    | Base Sepolia. Selects the viem chain and the currency config                   |
+| `VITE_RPC_URL`                      | no       | `https://sepolia.base.org` | **Required in practice** — the public node rate-limits                         |
+| `VITE_REFRESH_INTERVAL_MS`          | no       | `5000`                     | Balance poll interval                                                          |
+| `VITE_IDENTITY_REGISTRY_ADDRESS`    | no       | known per chain            | ERC-8004 registry, for labelling rows with their agent                         |
+| `VITE_IDENTITY_REGISTRY_FROM_BLOCK` | no       | registry deploy block      | Start of the `agent_splitter` log sweep                                        |
+| `VITE_LOG_CHUNK_BLOCKS`             | no       | `500000`                   | Blocks per `eth_getLogs` call; lower it if the index is partial                |
+| `VITE_SHOW_DEMO_FLOW`               | no       | `false`                    | Enables `/claim-wallet` (alias `/devcon`). `"true"`/`"false"` only             |
+| `VITE_DEMO_FLOW_BASE_URL`           | no       | `window.location.origin`   | Base URL the demo QR encodes; only read when the flag is on                    |
+| `VITE_DEVCON_API_URL`               | no       | —                          | `agent-orchestration-api` base URL for `/claim-wallet`                         |
 
 `VITE_RPC_URL` is not in the original spec for this dashboard but is not optional in reality:
 `VITE_CHAIN_ID` selects a chain, it does not provide a transport. Mirror the wording of
 `erc8004-dashboard/.env.example`, which already documents the rate-limit failure mode.
 
 Validate all of it once at startup in `src/config/env.ts` and fail loudly with a readable message.
-A dashboard that renders empty because `VITE_TREASURY_ADDRESS` was unset is worse than one that
-refuses to boot.
+A dashboard that renders empty because `VITE_SPLITTER_FACTORY_ADDRESS` was unset is worse than one
+that refuses to boot. (`VITE_TREASURY_ADDRESS` is optional: unset, the treasury is the factory's
+own `treasury()`, read with the registry.)
 
 ## Agent identity
 

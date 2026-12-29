@@ -16,8 +16,13 @@ via_ir = false
 evm_version = "cancun"
 
 # `Deploy.s.sol` records the factory and implementation addresses here. Foundry sandboxes script
-# filesystem access, so the one directory the script writes has to be granted explicitly.
-fs_permissions = [{ access = "read-write", path = "./deployments" }]
+# filesystem access, so the paths the scripts touch have to be granted explicitly: the
+# deployments directory and the marketplace config at the repo root (MARKETPLACE_CONFIG). A config
+# kept elsewhere needs its own entry.
+fs_permissions = [
+  { access = "read-write", path = "./deployments" },
+  { access = "read-write", path = "../../marketplace.config.json" },
+]
 
 [fuzz]
 runs = 512

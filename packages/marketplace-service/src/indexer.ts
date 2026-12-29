@@ -159,13 +159,13 @@ export class ReviewIndexer {
       return;
     }
     const comment = result.review.comment ?? null;
-    const { proofOfPayment } = result.review;
+    const reviewFile = new TextDecoder().decode(result.bytes);
     if (!pop.valid) {
       store.markVerified(key, {
         status: 'invalid',
         reason: `pop:${pop.reason}`,
         comment,
-        proofOfPayment,
+        reviewFile,
       });
       return;
     }
@@ -176,7 +176,7 @@ export class ReviewIndexer {
       itemId: pop.itemId,
       blockTime: await this.deps.blockTimestamp(review.blockNumber),
       comment,
-      proofOfPayment,
+      reviewFile,
     });
   }
 }

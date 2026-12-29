@@ -102,7 +102,7 @@ export default function SellerReviews({
             load.reviews.map((review) => (
               <ReviewItem
                 key={`${review.clientAddress}:${review.feedbackIndex}`}
-                proofDocUrl={`${baseUrl}/v1/sellers/${agentId}/reviews/${review.clientAddress}/${review.feedbackIndex}/proof`}
+                reviewFileUrl={`${baseUrl}/v1/sellers/${agentId}/reviews/${review.clientAddress}/${review.feedbackIndex}/file`}
                 review={review}
                 scale={reputation.scale}
               />
@@ -114,21 +114,21 @@ export default function SellerReviews({
 }
 
 /**
- * One review. "on-chain proof" opens the review's evidence in `JsonDocumentDialog`: its
- * `giveFeedback` anchor next to the Proof-of-Purchase from the hash-checked review file. The link
+ * One review. "on-chain proof" opens its review file in `JsonDocumentDialog`: the JSON stored on
+ * Swarm whose keccak256 the `giveFeedback` transaction anchored, Proof-of-Purchase included. The link
  * itself stays the explorer's page for that transaction, for modified clicks (see `isPlainClick`).
  */
 function ReviewItem({
   review,
   scale,
-  proofDocUrl,
+  reviewFileUrl,
 }: {
   review: SellerReview;
   scale: SellerReputation['scale'];
-  proofDocUrl: string;
+  reviewFileUrl: string;
 }) {
   const [proofOpen, setProofOpen] = useState(false);
-  const proofUrl = txUrl(config.chain, review.anchorTx) ?? proofDocUrl;
+  const proofUrl = txUrl(config.chain, review.anchorTx) ?? reviewFileUrl;
   const purchaseUrl = review.purchaseTx ? txUrl(config.chain, review.purchaseTx) : undefined;
   const counted = review.status === 'counted';
 
@@ -165,7 +165,7 @@ function ReviewItem({
           href={proofUrl}
           target="_blank"
           rel="noopener noreferrer"
-          title="Show the giveFeedback transaction that anchors this review and the Proof-of-Purchase it cites."
+          title={`Show the review file whose hash feedback #${review.feedbackIndex} anchors on-chain (${review.feedbackHash}).`}
           onClick={(event) => {
             if (!isPlainClick(event)) return;
             event.preventDefault();
@@ -189,8 +189,8 @@ function ReviewItem({
 
       {proofOpen && (
         <JsonDocumentDialog
-          url={proofDocUrl}
-          kicker={`Review proof · ERC-8004 feedback #${review.feedbackIndex}`}
+          url={reviewFileUrl}
+          kicker={`Review file · ERC-8004 feedback #${review.feedbackIndex}`}
           fallbackTitle={`★ ${formatScore(review.value, scale)}/${scale.max} · ${STATUS_LABEL[review.status]}`}
           source="marketplace service"
           onClose={() => setProofOpen(false)}

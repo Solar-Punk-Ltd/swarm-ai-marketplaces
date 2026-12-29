@@ -4,7 +4,6 @@ import Database from 'better-sqlite3';
 import type {
   FeedbackRevokedEvent,
   NewFeedbackEvent,
-  ProofOfPayment,
   ResponseAppendedEvent,
 } from '@solarpunk/erc8004-adapter';
 
@@ -34,7 +33,7 @@ export interface IndexedReview {
   itemId: string | null;
   blockTime: number | null;
   comment: string | null; // from the verified review file; null until its content resolved
-  proofOfPayment: ProofOfPayment | null; // likewise, as the file states it
+  reviewFile: string | null; // the review file as fetched (keccak256 = feedbackHash); likewise
 }
 
 interface Row {
@@ -56,7 +55,7 @@ interface Row {
   item_id: string | null;
   block_time: number | null;
   comment: string | null;
-  proof_of_payment: string | null; // JSON
+  review_file: string | null;
 }
 
 /**
@@ -94,7 +93,7 @@ export class IndexStore {
         item_id        TEXT,
         block_time     INTEGER,
         comment        TEXT,
-        proof_of_payment TEXT,
+        review_file    TEXT,
         PRIMARY KEY (agent_id, client_address, feedback_index)
       );
       CREATE INDEX IF NOT EXISTS reviews_status ON reviews(status);
@@ -120,7 +119,7 @@ export class IndexStore {
     // Databases from before review content was kept: add the columns and re-verify the valid
     // reviews, which fetches their content again and fills them in.
     const columns = this.db.prepare('PRAGMA table_info(reviews)').all() as { name: string }[];
-    const missing = ['comment', 'proof_of_payment'].filter(
+    const missing = ['comment', 'review_file'].filter(
       (name) => !columns.some((c) => c.name === name),
     );
     if (missing.length > 0) {
@@ -128,6 +127,10 @@ export class IndexStore {
         for (const name of missing) this.db.exec(`ALTER TABLE reviews ADD COLUMN ${name} TEXT`);
         this.db.exec("UPDATE reviews SET status = 'pending', attempts = 0 WHERE status = 'valid'");
       })();
+    }
+    // An unreleased build kept only the Proof-of-Purchase; the review file replaced it.
+    if (columns.some((c) => c.name === 'proof_of_payment')) {
+      this.db.exec('ALTER TABLE reviews DROP COLUMN proof_of_payment');
     }
   }
 
@@ -238,14 +241,14 @@ export class IndexStore {
           itemId: string;
           blockTime: number;
           comment: string | null;
-          proofOfPayment: ProofOfPayment;
+          reviewFile: string;
         }
       | {
           status: 'invalid';
           reason: string;
           // Once the content resolved (a PoP failure), what it said.
           comment?: string | null;
-          proofOfPayment?: ProofOfPayment;
+          reviewFile?: string;
         }
       | { status: 'pending'; reason: string }, // transient: retry later
   ): void {
@@ -254,15 +257,12 @@ export class IndexStore {
     const blockTime = verdict.status === 'valid' ? verdict.blockTime : null;
     const reason = verdict.status === 'valid' ? null : verdict.reason;
     const comment = verdict.status === 'pending' ? null : (verdict.comment ?? null);
-    const proof =
-      verdict.status !== 'pending' && verdict.proofOfPayment
-        ? JSON.stringify(verdict.proofOfPayment)
-        : null;
+    const reviewFile = verdict.status === 'pending' ? null : (verdict.reviewFile ?? null);
     this.db
       .prepare(
         `UPDATE reviews SET status = ?, reason = ?, purchase_tx = ?, item_id = ?,
            block_time = COALESCE(?, block_time), comment = COALESCE(?, comment),
-           proof_of_payment = COALESCE(?, proof_of_payment), attempts = attempts + 1
+           review_file = COALESCE(?, review_file), attempts = attempts + 1
          WHERE agent_id = ? AND client_address = ? AND feedback_index = ?`,
       )
       .run(
@@ -272,7 +272,7 @@ export class IndexStore {
         itemId,
         blockTime,
         comment,
-        proof,
+        reviewFile,
         key.agentId,
         key.clientAddress.toLowerCase(),
         key.feedbackIndex,
@@ -326,8 +326,6 @@ function toReview(row: Row): IndexedReview {
     itemId: row.item_id,
     blockTime: row.block_time,
     comment: row.comment,
-    proofOfPayment: row.proof_of_payment
-      ? (JSON.parse(row.proof_of_payment) as ProofOfPayment)
-      : null,
+    reviewFile: row.review_file,
   };
 }

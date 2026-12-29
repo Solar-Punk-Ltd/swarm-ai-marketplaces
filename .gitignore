@@ -49,3 +49,7 @@ Thumbs.db
 # Claude Code worktrees and local settings
 .claude/worktrees/
 .claude/settings.local.json
+
+# Per-deployment marketplace config (copy marketplace.config.example.json). A marketplace built on
+# this framework may commit its own; the framework repo ships only the example.
+marketplace.config.json

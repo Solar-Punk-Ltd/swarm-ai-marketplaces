@@ -1,0 +1,27 @@
+{
+  "network": "eip155:84532",
+  "treasury": "0x0000000000000000000000000000000000000001",
+  "taxBps": 500,
+  "factoryOwner": "",
+  "splitterFactory": "",
+  "splitterFactoryDeployBlock": 0,
+  "erc8004": {
+    "chain": "base-sepolia",
+    "identityRegistry": "",
+    "reputationRegistry": ""
+  },
+  "acceptedAssets": ["0x036CbD53842c5426634e7929541eC2318f3dCF7e"],
+  "valueFloor": [],
+  "score": { "min": 0, "max": 100, "decimals": 0 },
+  "envelopes": {
+    "maxChunksPerRequest": 16,
+    "maxEnvelopesPerPurchase": 64,
+    "requestMaxAgeSeconds": 300
+  },
+  "reviewBatch": {
+    "provisioning": "first_review",
+    "sizeMb": 1,
+    "ttlDays": 30,
+    "retryAfterSeconds": 60
+  }
+}

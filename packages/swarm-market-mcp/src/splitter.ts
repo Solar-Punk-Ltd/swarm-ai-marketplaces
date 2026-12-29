@@ -17,6 +17,8 @@ import type { Account, Address, Chain, PublicClient, WalletClient } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { base, baseSepolia } from 'viem/chains';
 import config from './config';
+import { marketplaceApi } from './reviews';
+import { getErrorMessage } from './utils';
 
 const CHAINS: Record<string, Chain> = {
   'base-sepolia': baseSepolia,
@@ -58,10 +60,31 @@ export interface SplitterContext {
   seller: Address;
 }
 
-/** The configured factory, or undefined when SPLITTER_FACTORY_ADDRESS is unset. */
-export function factoryAddress(): Address | undefined {
+let serviceFactory: Promise<Address> | undefined;
+
+/**
+ * The marketplace's factory: SPLITTER_FACTORY_ADDRESS when set, else the one the marketplace
+ * service publishes (GET /v1/reviews/config, from its marketplace config file). Undefined when
+ * neither is configured; throws when the service is configured but unreachable.
+ */
+export async function factoryAddress(): Promise<Address | undefined> {
   const { factoryAddress: factory } = config.splitter;
-  return factory ? getAddress(factory) : undefined;
+  if (factory) return getAddress(factory);
+  const url = config.review.marketplaceServiceUrl;
+  if (!url) return undefined;
+
+  // Fetched once per process; a failure is not cached, so the next call retries.
+  serviceFactory ??= marketplaceApi(url)
+    .getTerms()
+    .then((terms) => getAddress(terms.review.splitterFactory));
+  try {
+    return await serviceFactory;
+  } catch (err) {
+    serviceFactory = undefined;
+    throw new Error(
+      `Could not read the splitter factory from the marketplace service at ${url}: ${getErrorMessage(err)}`,
+    );
+  }
 }
 
 /** The configured seller, or undefined when AGENT_PAYMENT_ADDRESS is unset. */
@@ -71,10 +94,11 @@ export function sellerAddress(): Address | undefined {
 }
 
 /** Both halves of the configuration, or undefined when either is missing. */
-export function splitterContext(): SplitterContext | undefined {
-  const factory = factoryAddress();
+export async function splitterContext(): Promise<SplitterContext | undefined> {
   const seller = sellerAddress();
-  if (!factory || !seller) return undefined;
+  if (!seller) return undefined;
+  const factory = await factoryAddress();
+  if (!factory) return undefined;
   return { factory, seller };
 }
 
@@ -184,14 +208,14 @@ export async function resolvePayTo(
   payments: PaymentInput[],
   itemId: string,
 ): Promise<PaymentRequirements[]> {
-  const ctx = splitterContext();
+  const ctx = await splitterContext();
 
   if (!ctx) {
     return payments.map((payment) => {
       if (!payment.payTo) {
         throw new Error(
           `Item ${itemId}: payment entry has no payTo, and no splitter is configured. ` +
-            'Set SPLITTER_FACTORY_ADDRESS + AGENT_PAYMENT_ADDRESS, or supply payTo explicitly.',
+            'Set AGENT_PAYMENT_ADDRESS and SPLITTER_FACTORY_ADDRESS (or MARKETPLACE_SERVICE_URL), or supply payTo explicitly.',
         );
       }
       return { ...payment, payTo: payment.payTo };

@@ -180,26 +180,13 @@ export async function verifyPoP(
   if (!linked) return fail('splitter_unlinked');
   if (!sameAddress(linked, transfer.to)) return fail('no_transfer_to_splitter');
 
-  // The link is owner-written, so the splitter must be a real clone of this marketplace's factory,
-  // carrying terms the marketplace accepts — otherwise sellers could mint untaxed PoP.
-  const info = await reader.getSplitterInfo(linked);
-  if (!info || info.seller === ZeroAddress) return fail('splitter_not_factory_clone');
-  const registered = await reader.splitterOf(config.splitterFactory, info.seller);
-  if (!sameAddress(registered, linked)) return fail('splitter_not_factory_clone');
-  const termsOk = config.splitterTerms.some(
-    (t) => sameAddress(t.treasury, info.treasury) && t.taxBps === info.taxBps,
+  const checked = await checkAgentSplitter(
+    { agentId, splitter: linked, payeesBlock: receipt.blockNumber - 1 },
+    reader,
+    config,
   );
-  if (!termsOk) return fail('splitter_terms_mismatch');
-
-  // The clone must belong to this agent: its seller is the agent's NFT owner or registered agent
-  // wallet, as of the block before settlement. Otherwise an owner could link another agent's
-  // splitter and collect reviews for purchases made from that agent.
-  const payees = await reader.getAgentPayees(agentId, receipt.blockNumber - 1);
-  const sellerIsAgent =
-    payees !== null &&
-    (sameAddress(info.seller, payees.owner) ||
-      (payees.agentWallet !== null && sameAddress(info.seller, payees.agentWallet)));
-  if (!sellerIsAgent) return fail('splitter_seller_mismatch');
+  if (!checked.ok) return fail(checked.reason);
+  const info = checked.info;
 
   // Rule 3 — accepted token, at or above the floor.
   if (!config.acceptedAssets.some((a) => sameAddress(a, transfer.token))) {
@@ -256,6 +243,55 @@ export async function verifyPoP(
     settlementLogIndex: transfer.logIndex,
     itemId: intent.message.itemId,
   };
+}
+
+export type SplitterCheck =
+  | { ok: true; info: SplitterInfo }
+  | {
+      ok: false;
+      reason: 'splitter_not_factory_clone' | 'splitter_terms_mismatch' | 'splitter_seller_mismatch';
+    };
+
+/**
+ * Whether `splitter` is a splitter this marketplace accepts for `agentId` (PoP rule 2's link
+ * checks; also used to decide which registrations get a review batch).
+ */
+export async function checkAgentSplitter(
+  params: {
+    agentId: bigint;
+    splitter: string;
+    /** Block at whose end the agent's NFT owner / agent wallet are read. */
+    payeesBlock: number;
+  },
+  reader: PoPChainReader,
+  config: Pick<ReviewMarketplaceConfig, 'splitterFactory' | 'splitterTerms'>,
+): Promise<SplitterCheck> {
+  const { agentId, splitter, payeesBlock } = params;
+
+  // The link is owner-written, so the splitter must be a real clone of this marketplace's factory,
+  // carrying terms the marketplace accepts — otherwise sellers could mint untaxed PoP.
+  const info = await reader.getSplitterInfo(splitter);
+  if (!info || info.seller === ZeroAddress)
+    return { ok: false, reason: 'splitter_not_factory_clone' };
+  const registered = await reader.splitterOf(config.splitterFactory, info.seller);
+  if (!sameAddress(registered, splitter))
+    return { ok: false, reason: 'splitter_not_factory_clone' };
+  const termsOk = config.splitterTerms.some(
+    (t) => sameAddress(t.treasury, info.treasury) && t.taxBps === info.taxBps,
+  );
+  if (!termsOk) return { ok: false, reason: 'splitter_terms_mismatch' };
+
+  // The clone must belong to this agent: its seller is the agent's NFT owner or registered agent
+  // wallet (for PoP, as of the block before settlement). Otherwise an owner could link another
+  // agent's splitter and collect reviews for purchases made from that agent.
+  const payees = await reader.getAgentPayees(agentId, payeesBlock);
+  const sellerIsAgent =
+    payees !== null &&
+    (sameAddress(info.seller, payees.owner) ||
+      (payees.agentWallet !== null && sameAddress(info.seller, payees.agentWallet)));
+  if (!sellerIsAgent) return { ok: false, reason: 'splitter_seller_mismatch' };
+
+  return { ok: true, info };
 }
 
 interface ParsedTransfer {

@@ -57,9 +57,10 @@ const events = [
   event(carol, 1n, 90n, 130, 'c1'),
 ];
 const reviews: Record<string, ReviewVerification> = {
-  a1: { valid: true, review: review('0xA', 'great'), reference: 'r' },
-  b1: { valid: true, review: review('0xB'), reference: 'r' },
-  a2: { valid: true, review: review('0xa'), reference: 'r' }, // same purchase, other case
+  a1: { valid: true, review: review('0xA', 'great'), reference: 'r', bytes: new Uint8Array() },
+  b1: { valid: true, review: review('0xB'), reference: 'r', bytes: new Uint8Array() },
+  // same purchase, other case
+  a2: { valid: true, review: review('0xa'), reference: 'r', bytes: new Uint8Array() },
   c1: { valid: false, reason: 'content_unavailable' },
 };
 

@@ -1,38 +1,35 @@
 import express from 'express';
 import { Bee } from '@ethersphere/bee-js';
-import { Contract, JsonRpcProvider, getAddress } from 'ethers';
+import { Contract, EventLog, JsonRpcProvider, getAddress, getBytes } from 'ethers';
 import {
+  AGENT_SPLITTER,
+  IDENTITY_REGISTRY_ABI,
   RECENT_BLOCK_COUNT,
   SPLITTER_FACTORY_ABI,
+  checkAgentSplitter,
   createERC8004Client,
   createPoPChainReader,
+  decodeSplitterMetadata,
   findAnchoredPurchase,
+  queryFilterChunked,
   verifyPoP,
   verifyReview,
   type ReviewMarketplaceConfig,
 } from '@solarpunk/erc8004-adapter';
 import { BatchManager } from './batches.js';
-import { loadConfig, type ServiceConfig } from './config.js';
+import { loadConfig } from './config.js';
 import { readOnlyCors } from './cors.js';
-import { Store } from './db.js';
+import { Store, type SplitterTerms } from './db.js';
 import { envelopesHandler } from './envelopes.js';
 import { IndexStore } from './index-store.js';
 import { ReviewIndexer } from './indexer.js';
-import { reputationHandler, reviewProofHandler, reviewsHandler } from './reputation.js';
-import { publicReviewConfig, reviewConfigHandler } from './reviews-config.js';
+import { MarketplaceWatcher } from './marketplace-watcher.js';
+import { reputationHandler, reviewFileHandler, reviewsHandler } from './reputation.js';
+import { configHandler, publicMarketplaceConfig, publicReviewConfig } from './reviews-config.js';
 
-// Without SPLITTER_TERMS, accept the terms the factory currently stamps on new clones.
-async function resolveSplitterTerms(
-  config: ServiceConfig,
-  provider: JsonRpcProvider,
-): Promise<{ treasury: string; taxBps: number }[]> {
-  if (config.splitterTerms) return config.splitterTerms;
-  const factory = new Contract(config.splitterFactory, SPLITTER_FACTORY_ABI, provider);
-  const [treasury, taxBps] = await Promise.all([
-    factory.treasury() as Promise<string>,
-    factory.defaultTaxBps() as Promise<bigint>,
-  ]);
-  return [{ treasury: getAddress(treasury), taxBps: Number(taxBps) }];
+// Only decoded event logs carry args; a log the ABI can't decode is skipped.
+function eventLogs(logs: Awaited<ReturnType<typeof queryFilterChunked>>): EventLog[] {
+  return logs.filter((log): log is EventLog => log instanceof EventLog);
 }
 
 async function main(): Promise<void> {
@@ -62,7 +59,7 @@ async function main(): Promise<void> {
     identityRegistry: getAddress(erc8004.identity.contractAddress),
     reputationRegistry: getAddress(erc8004.reputation.contractAddress),
     splitterFactory: config.splitterFactory,
-    splitterTerms: await resolveSplitterTerms(config, provider),
+    splitterTerms: [], // filled by the watcher below before the server starts
     acceptedAssets: config.acceptedAssets,
     valueFloor: config.valueFloor,
   };
@@ -76,15 +73,101 @@ async function main(): Promise<void> {
     identityRegistry: reviewConfig.identityRegistry,
   });
 
+  const factory = new Contract(config.splitterFactory, SPLITTER_FACTORY_ABI, provider);
+  const identity = new Contract(reviewConfig.identityRegistry, IDENTITY_REGISTRY_ABI, provider);
+  const watcher = new MarketplaceWatcher(
+    {
+      store,
+      latestBlock: () => provider.getBlockNumber(),
+      factoryTerms: async (): Promise<SplitterTerms> => {
+        const [treasury, taxBps] = await Promise.all([
+          factory.treasury() as Promise<string>,
+          factory.defaultTaxBps() as Promise<bigint>,
+        ]);
+        return { treasury: getAddress(treasury), taxBps: Number(taxBps) };
+      },
+      splitterCreated: async (from, to) => {
+        const logs = await queryFilterChunked(
+          factory,
+          factory.filters.SplitterCreated(),
+          from,
+          to,
+          config.logRangeMax,
+        );
+        return eventLogs(logs).map((log) => ({
+          treasury: getAddress(log.args.treasury as string),
+          taxBps: Number(log.args.taxBps),
+        }));
+      },
+      splitterLinks: async (from, to) => {
+        const logs = await queryFilterChunked(
+          identity,
+          identity.filters.MetadataSet(null, AGENT_SPLITTER),
+          from,
+          to,
+          config.logRangeMax,
+        );
+        return eventLogs(logs).map((log) => ({
+          agentId: log.args.agentId as bigint,
+          splitter: decodeSplitterMetadata(getBytes(log.args.metadataValue as string)),
+          blockNumber: log.blockNumber,
+        }));
+      },
+      checkSplitter: (agentId, splitter, payeesBlock) =>
+        checkAgentSplitter({ agentId, splitter, payeesBlock }, reader, reviewConfig),
+      provision: (agentId) => batches.usableBatch(agentId),
+      onTerms: (terms) => {
+        reviewConfig.splitterTerms = terms;
+      },
+      log: (message) => console.log(`[watcher] ${message}`),
+    },
+    {
+      startBlock: config.splitterFactoryDeployBlock,
+      confirmations: config.indexer.confirmations,
+      maxBlocksPerTick: config.indexer.maxBlocksPerTick,
+      provisioning: config.reviewBatch.provisioning,
+      pollMs: config.indexer.pollSeconds * 1000,
+    },
+  );
+  if (config.splitterFactoryDeployBlock === undefined) {
+    console.warn(
+      'splitterFactoryDeployBlock is not set in the marketplace config — only the factory terms ' +
+        'seen from now on are accepted, so clones made under an earlier tax rate fail PoP.',
+    );
+  }
+  // PoP must know every clone's terms before the first request: finish the scan first.
+  await watcher.catchUp();
+  const { treasury, taxBps } = config.desiredTerms;
+  const live = watcher.factoryTerms!;
+  if (
+    (treasury !== undefined && getAddress(treasury) !== live.treasury) ||
+    (taxBps !== undefined && taxBps !== live.taxBps)
+  ) {
+    console.warn(
+      `The factory has ${live.treasury}@${live.taxBps}bps but the marketplace config asks for ` +
+        `${treasury ?? live.treasury}@${taxBps ?? live.taxBps}bps. Run the contracts SyncTerms ` +
+        'script with the factory owner key to apply it (it affects new clones only).',
+    );
+  }
+  watcher.start();
+
   const app = express();
   app.use(express.json({ limit: '256kb' }));
 
-  // Browser dashboards read these two; the envelope endpoint stays server-to-server.
+  // Browser dashboards read these; the envelope endpoint stays server-to-server.
   const cors = readOnlyCors(config.corsAllowedOrigins);
   app.use('/v1/reviews/config', cors);
+  app.use('/v1/marketplace/config', cors);
   app.use('/v1/sellers', cors);
 
-  app.get('/v1/reviews/config', reviewConfigHandler(publicReviewConfig(reviewConfig, config)));
+  app.get(
+    '/v1/reviews/config',
+    configHandler(() => publicReviewConfig(reviewConfig, config)),
+  );
+  app.get(
+    '/v1/marketplace/config',
+    configHandler(() => publicMarketplaceConfig(reviewConfig, config, watcher.factoryTerms!)),
+  );
   app.post(
     '/v1/reviews/envelopes',
     envelopesHandler({
@@ -141,19 +224,8 @@ async function main(): Promise<void> {
     app.get('/v1/sellers/:agentId/reputation', reputationHandler(indexStore, config.score));
     app.get('/v1/sellers/:agentId/reviews', reviewsHandler(indexStore, config.score));
     app.get(
-      '/v1/sellers/:agentId/reviews/:clientAddress/:feedbackIndex/proof',
-      reviewProofHandler(indexStore, config.score, {
-        chainId: config.chainId.toString(),
-        reputationRegistry: reviewConfig.reputationRegistry,
-      }),
-    );
-    app.get('/v1/sellers/:agentId/reviews', reviewsHandler(indexStore, config.score));
-    app.get(
-      '/v1/sellers/:agentId/reviews/:clientAddress/:feedbackIndex/proof',
-      reviewProofHandler(indexStore, config.score, {
-        chainId: config.chainId.toString(),
-        reputationRegistry: reviewConfig.reputationRegistry,
-      }),
+      '/v1/sellers/:agentId/reviews/:clientAddress/:feedbackIndex/file',
+      reviewFileHandler(indexStore),
     );
     indexer.start();
   }

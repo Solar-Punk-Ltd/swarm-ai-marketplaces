@@ -346,7 +346,7 @@ export function MarketplaceProvider({ children }: { children: ReactNode }) {
         const current = registryRef.current;
         if (current) {
           const snapshot = await readBalances(client, {
-            treasury: config.treasury,
+            treasury: config.treasury ?? current.factory.treasury,
             sellers: current.sellers,
             currencies: config.currencies,
           });

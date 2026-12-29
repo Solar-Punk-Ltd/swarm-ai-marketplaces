@@ -1,8 +1,53 @@
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Wallet } from 'ethers';
-import { loadConfig, parseChainId, parseSplitterTerms, parseValueFloor } from '../src/config.js';
+import { loadConfig, parseChainId, parseValueFloor } from '../src/config.js';
+import { parseMarketplaceConfig } from '../src/marketplace-config.js';
 
 const token = Wallet.createRandom().address;
 const factory = Wallet.createRandom().address;
+const treasury = Wallet.createRandom().address;
+
+// Every marketplace value the old env layout carried; cleared so a developer's .env can't leak in.
+const MARKETPLACE_ENV = [
+  'NETWORK',
+  'ERC8004_CHAIN',
+  'IDENTITY_REGISTRY',
+  'REPUTATION_REGISTRY',
+  'SPLITTER_FACTORY_ADDRESS',
+  'ACCEPTED_ASSETS',
+  'VALUE_FLOOR',
+  'SCORE_MIN',
+  'SCORE_MAX',
+  'SCORE_DECIMALS',
+  'MAX_CHUNKS_PER_REQUEST',
+  'MAX_ENVELOPES_PER_PURCHASE',
+  'REQUEST_MAX_AGE_SECONDS',
+  'REVIEW_BATCH_SIZE_MB',
+  'REVIEW_BATCH_TTL_DAYS',
+  'BATCH_RETRY_AFTER_SECONDS',
+];
+
+function writeConfig(body: unknown): string {
+  const path = join(mkdtempSync(join(tmpdir(), 'mkt-')), 'marketplace.config.json');
+  writeFileSync(path, JSON.stringify(body));
+  return path;
+}
+
+const fileBody = {
+  network: 'eip155:84532',
+  treasury,
+  taxBps: 500,
+  factoryOwner: '',
+  splitterFactory: factory,
+  splitterFactoryDeployBlock: 1234,
+  acceptedAssets: [token],
+  valueFloor: [{ asset: token, amount: '1000' }],
+  score: { min: 1, max: 5, decimals: 1 },
+  envelopes: { maxChunksPerRequest: 8 },
+  reviewBatch: { provisioning: 'registration', sizeMb: 2 },
+};
 
 describe('config parsing', () => {
   it('parses CAIP-2 networks', () => {
@@ -10,12 +55,7 @@ describe('config parsing', () => {
     expect(() => parseChainId('84532')).toThrow();
   });
 
-  it('parses splitter terms and value floors', () => {
-    const treasury = Wallet.createRandom().address;
-    expect(parseSplitterTerms(`${treasury.toLowerCase()}:500`)).toEqual([
-      { treasury, taxBps: 500 },
-    ]);
-    expect(() => parseSplitterTerms(`${treasury}:20001`)).toThrow('taxBps');
+  it('parses value floors', () => {
     expect(parseValueFloor(`${token}:1000, ${factory}:5`)).toEqual([
       { asset: token, amount: 1000n },
       { asset: factory, amount: 5n },
@@ -24,48 +64,105 @@ describe('config parsing', () => {
   });
 });
 
+describe('parseMarketplaceConfig', () => {
+  it('reads the file and treats blank placeholders as unset', () => {
+    const config = parseMarketplaceConfig({
+      ...fileBody,
+      splitterFactory: '',
+      erc8004: { chain: 'base-sepolia', identityRegistry: '' },
+    });
+    expect(config.splitterFactory).toBeUndefined();
+    expect(config.factoryOwner).toBeUndefined();
+    expect(config.erc8004.identityRegistry).toBeUndefined();
+    expect(config.taxBps).toBe(500);
+    expect(config.valueFloor).toEqual([{ asset: token, amount: 1000n }]);
+    expect(config.reviewBatch).toEqual({
+      provisioning: 'registration',
+      sizeMb: 2,
+      ttlDays: 30,
+      retryAfterSeconds: 60,
+    });
+  });
+
+  it('rejects bad values with the field name', () => {
+    expect(() => parseMarketplaceConfig({ ...fileBody, taxBps: 20_000 })).toThrow('taxBps');
+    expect(() => parseMarketplaceConfig({ ...fileBody, treasury: '0x12' })).toThrow('treasury');
+    expect(() => parseMarketplaceConfig({ ...fileBody, acceptedAssets: 'x' })).toThrow(
+      'acceptedAssets',
+    );
+    expect(() =>
+      parseMarketplaceConfig({ ...fileBody, reviewBatch: { provisioning: 'onboarding' } }),
+    ).toThrow('provisioning');
+    expect(() => parseMarketplaceConfig({ ...fileBody, score: { min: 6, max: 5 } })).toThrow(
+      'score.min',
+    );
+  });
+});
+
 describe('loadConfig', () => {
   const saved = { ...process.env };
+  const env = (extra: Record<string, string>) => {
+    process.env = { ...saved, ...extra };
+    for (const key of MARKETPLACE_ENV) if (!(key in extra)) delete process.env[key];
+  };
+  let warn: jest.SpyInstance;
+  beforeEach(() => {
+    warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+  });
+  const cwd = process.cwd();
   afterEach(() => {
     process.env = { ...saved };
+    process.chdir(cwd);
+    warn.mockRestore();
+  });
+
+  it('takes marketplace values from the file', () => {
+    env({ MARKETPLACE_CONFIG: writeConfig(fileBody) });
+    const config = loadConfig();
+    expect(config.splitterFactory).toBe(factory);
+    expect(config.splitterFactoryDeployBlock).toBe(1234);
+    expect(config.desiredTerms).toEqual({ treasury, taxBps: 500 });
+    expect(config.score).toEqual({ min: 1, max: 5, decimals: 1 });
+    expect(config.maxEnvelopesPerPurchase).toBe(32); // 4 x maxChunksPerRequest
+    expect(config.reviewBatch.provisioning).toBe('registration');
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('lets the deprecated env variables override the file, with a warning', () => {
+    env({
+      MARKETPLACE_CONFIG: writeConfig(fileBody),
+      SCORE_MAX: '10',
+      MAX_CHUNKS_PER_REQUEST: '4',
+    });
+    const config = loadConfig();
+    expect(config.score.max).toBe(10);
+    expect(config.maxEnvelopesPerPurchase).toBe(16);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('SCORE_MAX, MAX_CHUNKS_PER_REQUEST'));
+  });
+
+  it('still runs from env alone when there is no file', () => {
+    env({
+      MARKETPLACE_CONFIG: '',
+      SPLITTER_FACTORY_ADDRESS: factory,
+      ACCEPTED_ASSETS: token,
+    });
+    process.chdir(mkdtempSync(join(tmpdir(), 'mkt-cwd-'))); // no default file in reach
+    const config = loadConfig();
+    expect(config.splitterFactory).toBe(factory);
+    expect(config.splitterFactoryDeployBlock).toBeUndefined();
+    expect(config.reviewBatch.provisioning).toBe('first_review');
   });
 
   it('requires the factory and accepted assets — no marketplace value has a default', () => {
-    process.env = { ...saved, ACCEPTED_ASSETS: token };
-    delete process.env.SPLITTER_FACTORY_ADDRESS;
-    expect(() => loadConfig()).toThrow('SPLITTER_FACTORY_ADDRESS');
+    env({ MARKETPLACE_CONFIG: writeConfig({ ...fileBody, splitterFactory: '' }) });
+    expect(() => loadConfig()).toThrow('splitterFactory');
 
-    process.env = { ...saved, SPLITTER_FACTORY_ADDRESS: factory };
-    delete process.env.ACCEPTED_ASSETS;
-    expect(() => loadConfig()).toThrow('ACCEPTED_ASSETS');
+    env({ MARKETPLACE_CONFIG: writeConfig({ ...fileBody, acceptedAssets: [] }) });
+    expect(() => loadConfig()).toThrow('acceptedAssets');
   });
 
-  it('applies defaults and derives the envelope quota from the chunk cap', () => {
-    process.env = {
-      ...saved,
-      SPLITTER_FACTORY_ADDRESS: factory,
-      ACCEPTED_ASSETS: token,
-      MAX_CHUNKS_PER_REQUEST: '8',
-    };
-    for (const key of ['MAX_ENVELOPES_PER_PURCHASE', 'SPLITTER_TERMS', 'VALUE_FLOOR', 'NETWORK']) {
-      delete process.env[key];
-    }
-    const config = loadConfig();
-    expect(config.chainId).toBe(84532n);
-    expect(config.maxEnvelopesPerPurchase).toBe(32);
-    expect(config.splitterTerms).toBeUndefined(); // read from the factory at startup
-    expect(config.valueFloor).toEqual([]);
-    expect(config.acceptedAssets).toEqual([token]);
-  });
-
-  it('rejects an inverted score range', () => {
-    process.env = {
-      ...saved,
-      SPLITTER_FACTORY_ADDRESS: factory,
-      ACCEPTED_ASSETS: token,
-      SCORE_MIN: '10',
-      SCORE_MAX: '5',
-    };
-    expect(() => loadConfig()).toThrow('SCORE_MIN');
+  it('fails when MARKETPLACE_CONFIG names a missing file', () => {
+    env({ MARKETPLACE_CONFIG: join(tmpdir(), 'does-not-exist.json') });
+    expect(() => loadConfig()).toThrow('MARKETPLACE_CONFIG');
   });
 });

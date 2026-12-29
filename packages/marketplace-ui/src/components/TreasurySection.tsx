@@ -12,10 +12,13 @@ import styles from './styles.module.css';
 export default function TreasurySection() {
   const { registry, balances } = useMarketplace();
 
-  // The factory's treasury is the address clones actually pay into. If VITE_TREASURY_ADDRESS
-  // points somewhere else, the balances on this card are not the marketplace's revenue.
+  // The factory's treasury is the address clones actually pay into, and the one shown unless
+  // VITE_TREASURY_ADDRESS overrides it. If that points somewhere else, the balances on this card
+  // are not the marketplace's revenue.
   const factoryTreasury = registry?.factory.treasury;
+  const treasury = config.treasury ?? factoryTreasury;
   const mismatch =
+    config.treasury !== undefined &&
     factoryTreasury !== undefined &&
     factoryTreasury.toLowerCase() !== config.treasury.toLowerCase();
 
@@ -41,7 +44,7 @@ export default function TreasurySection() {
             <RoleTip label="Marketplace treasury">
               <TreasuryIcon size={40} />
             </RoleTip>
-            <AddressLink address={config.treasury} />
+            {treasury ? <AddressLink address={treasury} /> : <Skeleton width={120} />}
           </div>
           <DistributeAllButton />
         </div>

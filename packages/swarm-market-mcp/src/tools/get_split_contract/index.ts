@@ -19,9 +19,11 @@ import { factoryAddress, readSplitter, sellerAddress } from '../../splitter';
 import { GetSplitContractArgs } from './models';
 
 export async function getSplitContract(args: GetSplitContractArgs): Promise<ToolResponse> {
-  const factory = factoryAddress();
+  const factory = await factoryAddress();
   if (!factory) {
-    return getToolErrorResponse('Splitter is not configured. Set SPLITTER_FACTORY_ADDRESS.');
+    return getToolErrorResponse(
+      'Splitter is not configured. Set SPLITTER_FACTORY_ADDRESS or MARKETPLACE_SERVICE_URL.',
+    );
   }
 
   let seller = sellerAddress();

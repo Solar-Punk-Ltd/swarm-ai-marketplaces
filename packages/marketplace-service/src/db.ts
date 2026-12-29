@@ -12,6 +12,11 @@ export interface BatchRow {
   updatedAt: string;
 }
 
+export interface SplitterTerms {
+  treasury: string;
+  taxBps: number;
+}
+
 export type ReserveResult =
   | { ok: true; issued: number }
   | { ok: false; reason: 'quota_exceeded' | 'other_client'; issued: number };
@@ -47,6 +52,15 @@ export class Store {
         issued_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS envelopes_tx_hash ON envelopes(tx_hash);
+      CREATE TABLE IF NOT EXISTS splitter_terms (
+        treasury TEXT NOT NULL,
+        tax_bps  INTEGER NOT NULL,
+        PRIMARY KEY (treasury, tax_bps)
+      );
+      CREATE TABLE IF NOT EXISTS watcher_state (
+        key   TEXT PRIMARY KEY,
+        value INTEGER NOT NULL
+      );
     `);
   }
 
@@ -143,6 +157,38 @@ export class Store {
     this.db.transaction(() => {
       for (const address of addresses) insert.run(txHash.toLowerCase(), address, batchId, issuedAt);
     })();
+  }
+
+  /** Every (treasury, taxBps) a clone of the factory was created with, as seen so far. */
+  splitterTerms(): SplitterTerms[] {
+    const rows = this.db.prepare('SELECT treasury, tax_bps FROM splitter_terms').all() as {
+      treasury: string;
+      tax_bps: number;
+    }[];
+    return rows.map((r) => ({ treasury: r.treasury, taxBps: r.tax_bps }));
+  }
+
+  /** Stores the terms seen in one scanned block range and advances the checkpoint atomically. */
+  recordWatchedRange(toBlock: number, terms: SplitterTerms[]): void {
+    const insert = this.db.prepare(
+      'INSERT OR IGNORE INTO splitter_terms (treasury, tax_bps) VALUES (?, ?)',
+    );
+    this.db.transaction(() => {
+      for (const t of terms) insert.run(t.treasury, t.taxBps);
+      this.db
+        .prepare(
+          `INSERT INTO watcher_state (key, value) VALUES ('checkpoint', ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        )
+        .run(toBlock);
+    })();
+  }
+
+  watcherCheckpoint(): number | null {
+    const row = this.db
+      .prepare("SELECT value FROM watcher_state WHERE key = 'checkpoint'")
+      .get() as { value: number } | undefined;
+    return row?.value ?? null;
   }
 
   close(): void {

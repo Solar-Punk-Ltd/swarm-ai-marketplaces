@@ -64,10 +64,10 @@ export async function linkSplitContract(args: LinkSplitContractArgs): Promise<To
       return getToolErrorResponse(`Invalid splitter address: ${args.splitter}`);
     }
   } else {
-    factory = factoryAddress();
+    factory = await factoryAddress();
     if (!factory) {
       return getToolErrorResponse(
-        'No splitter given and SPLITTER_FACTORY_ADDRESS is unset. Pass splitter explicitly.',
+        'No splitter given and no factory is configured (SPLITTER_FACTORY_ADDRESS or MARKETPLACE_SERVICE_URL). Pass splitter explicitly.',
       );
     }
 

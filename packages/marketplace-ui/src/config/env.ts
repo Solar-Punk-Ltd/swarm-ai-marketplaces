@@ -13,7 +13,11 @@ import type { Currency } from './currencies';
 import { DEFAULT_LOG_CHUNK_BLOCKS, IDENTITY_REGISTRIES } from './registry';
 
 export interface AppConfig {
-  treasury: Address;
+  /**
+   * Treasury to show. Unset → the factory's own `treasury()`, which is what clones pay into; set it
+   * only to watch a different address (the dashboard then warns about the mismatch).
+   */
+  treasury?: Address;
   factory: Address;
   chain: Chain;
   rpcUrl: string;
@@ -176,7 +180,9 @@ function parseConfig(): AppConfig {
   const problems: string[] = [];
   const env = import.meta.env;
 
-  const treasury = requireAddress(env.VITE_TREASURY_ADDRESS, 'VITE_TREASURY_ADDRESS', problems);
+  const treasury = env.VITE_TREASURY_ADDRESS
+    ? requireAddress(env.VITE_TREASURY_ADDRESS, 'VITE_TREASURY_ADDRESS', problems)
+    : undefined;
   const factory = requireAddress(
     env.VITE_SPLITTER_FACTORY_ADDRESS,
     'VITE_SPLITTER_FACTORY_ADDRESS',

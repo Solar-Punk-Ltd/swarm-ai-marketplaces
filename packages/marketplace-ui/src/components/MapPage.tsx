@@ -57,7 +57,7 @@ export default function MapPage() {
         registry,
         agentLinks,
         history,
-        treasury: config.treasury,
+        treasury: config.treasury ?? registry?.factory.treasury,
         period,
         now,
       });

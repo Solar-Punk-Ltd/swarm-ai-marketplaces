@@ -1,6 +1,7 @@
 import type { RequestHandler } from 'express';
 import type { ReviewMarketplaceConfig } from '@solarpunk/erc8004-adapter';
 import type { ServiceConfig } from './config.js';
+import type { SplitterTerms } from './db.js';
 
 /** The JSON body of GET /v1/reviews/config. Bigints are decimal strings. */
 export interface PublicReviewConfig {
@@ -39,9 +40,61 @@ export function publicReviewConfig(
   };
 }
 
-/** GET /v1/reviews/config — this marketplace's terms, so buyer tools hardcode nothing. */
-export function reviewConfigHandler(body: PublicReviewConfig): RequestHandler {
+/** The JSON body of GET /v1/marketplace/config: every marketplace setting in effect. */
+export interface PublicMarketplaceConfig {
+  network: string;
+  chainId: string;
+  identityRegistry: string;
+  reputationRegistry: string;
+  splitterFactory: string;
+  splitterFactoryDeployBlock: number | null;
+  // What the factory gives new clones now; read from chain, the on-chain record of the tax.
+  factoryTerms: SplitterTerms;
+  // Every clone's terms that PoP accepts (factoryTerms plus earlier rates).
+  splitterTerms: SplitterTerms[];
+  acceptedAssets: string[];
+  valueFloor: { asset: string; amount: string }[];
+  score: { min: number; max: number; decimals: number };
+  envelopes: {
+    maxChunksPerRequest: number;
+    maxEnvelopesPerPurchase: number;
+    requestMaxAgeSeconds: number;
+  };
+  reviewBatch: ServiceConfig['reviewBatch'];
+}
+
+export function publicMarketplaceConfig(
+  review: ReviewMarketplaceConfig,
+  config: ServiceConfig,
+  factoryTerms: SplitterTerms,
+): PublicMarketplaceConfig {
+  return {
+    network: config.network,
+    chainId: review.chainId.toString(),
+    identityRegistry: review.identityRegistry,
+    reputationRegistry: review.reputationRegistry,
+    splitterFactory: review.splitterFactory,
+    splitterFactoryDeployBlock: config.splitterFactoryDeployBlock ?? null,
+    factoryTerms,
+    splitterTerms: review.splitterTerms,
+    acceptedAssets: review.acceptedAssets,
+    valueFloor: review.valueFloor.map((f) => ({ asset: f.asset, amount: f.amount.toString() })),
+    score: config.score,
+    envelopes: {
+      maxChunksPerRequest: config.maxChunksPerRequest,
+      maxEnvelopesPerPurchase: config.maxEnvelopesPerPurchase,
+      requestMaxAgeSeconds: config.requestMaxAgeSeconds,
+    },
+    reviewBatch: config.reviewBatch,
+  };
+}
+
+/**
+ * Serves a config body built per request: the accepted splitter terms change while running (a
+ * tax change on the factory shows up within one watcher tick).
+ */
+export function configHandler(body: () => unknown): RequestHandler {
   return (_req, res) => {
-    res.json(body);
+    res.json(body());
   };
 }

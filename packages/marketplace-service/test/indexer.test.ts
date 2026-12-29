@@ -2,7 +2,6 @@ import type {
   FeedbackRevokedEvent,
   NewFeedbackEvent,
   PoPResult,
-  ProofOfPayment,
   ReviewDocument,
   ReviewVerification,
 } from '@solarpunk/erc8004-adapter';
@@ -14,7 +13,7 @@ import { Wallet } from 'ethers';
 import { IndexStore } from '../src/index-store.js';
 import { ReviewIndexer, type IndexerDeps, type IndexerOptions } from '../src/indexer.js';
 import { ServiceError } from '../src/errors.js';
-import { reviewProof, sellerReputation, sellerReviews } from '../src/reputation.js';
+import { reviewFile, sellerReputation, sellerReviews } from '../src/reputation.js';
 
 const SCALE = { min: 0, max: 100, decimals: 0 };
 const alice = Wallet.createRandom().address;
@@ -72,10 +71,15 @@ function revocation(
   };
 }
 
+/** The file a fake review was fetched as: its exact bytes are what the indexer keeps. */
+const fileOf = (txHash: string, comment?: string) =>
+  JSON.stringify({ comment, proofOfPayment: { txHash } });
+
 const okReview = (txHash: string, comment?: string): ReviewVerification => ({
   valid: true,
   review: { proofOfPayment: { txHash }, comment } as unknown as ReviewDocument,
   reference: 'r',
+  bytes: new TextEncoder().encode(fileOf(txHash, comment)),
 });
 
 const validPoP: PoPResult = {
@@ -295,36 +299,15 @@ describe('sellerReviews', () => {
     });
     expect(sellerReputation(store, '42', SCALE).popValidCount).toBe(1);
 
-    const anchor = { chainId: '84532', reputationRegistry: '0xRegistry' };
-    // Addresses match case-insensitively.
-    expect(
-      reviewProof(store, '42', alice.toUpperCase().replace('0X', '0x'), '1', SCALE, anchor),
-    ).toEqual({
-      review: {
-        agentId: '42',
-        feedbackIndex: '1',
-        clientAddress: alice.toLowerCase(),
-        value: 80,
-        status: 'counted',
-        reason: null,
-      },
-      anchor: {
-        chainId: '84532',
-        reputationRegistry: '0xRegistry',
-        txHash: `0x${(150).toString(16).padStart(64, '0')}`,
-        block: 150,
-        feedbackURI: 'a1',
-        feedbackHash: '0x00',
-      },
-      proofOfPayment: { txHash: '0xA' },
-    });
-    // A PoP failure still shows what the review claimed.
-    expect(reviewProof(store, '42', bob, '2', SCALE, anchor)).toMatchObject({
-      review: { status: 'not_counted', reason: 'pop:wrong_payer' },
-      proofOfPayment: { txHash: '0xB' },
-    });
-    // Revoked reviews are not served.
-    expect(() => reviewProof(store, '42', bob, '1', SCALE, anchor)).toThrow(ServiceError);
+    // The file exactly as fetched; addresses match case-insensitively.
+    expect(reviewFile(store, '42', alice.toUpperCase().replace('0X', '0x'), '1')).toBe(
+      fileOf('0xA', 'first'),
+    );
+    // A PoP failure still keeps what the review said.
+    expect(reviewFile(store, '42', bob, '2')).toBe(fileOf('0xB', 'junk'));
+    // Revoked and unknown reviews are not served.
+    expect(reviewFile(store, '42', bob, '1')).toBeNull();
+    expect(reviewFile(store, '42', alice, '9')).toBeNull();
   });
 
   it('shows unverified reviews as pending, without content', async () => {
@@ -339,6 +322,7 @@ describe('sellerReviews', () => {
       comment: null,
       reviewedAt: null,
     });
+    expect(reviewFile(store, '42', alice, '1')).toBeNull();
   });
 });
 
@@ -364,7 +348,7 @@ describe('IndexStore migration', () => {
 
     const store = new IndexStore(path);
     expect(
-      store.reviewsFor('42').map((r) => [r.status, r.attempts, r.comment, r.proofOfPayment]),
+      store.reviewsFor('42').map((r) => [r.status, r.attempts, r.comment, r.reviewFile]),
     ).toEqual([
       ['pending', 0, null, null],
       ['invalid', 1, null, null],
@@ -380,14 +364,32 @@ describe('IndexStore migration', () => {
         itemId: 'i',
         blockTime: 1,
         comment: 'hi',
-        proofOfPayment: { txHash: '0xa' } as ProofOfPayment,
+        reviewFile: '{"a":1}',
       },
     );
     reopened.close();
     expect(new IndexStore(path).reviewsFor('42')[0]).toMatchObject({
       status: 'valid',
       comment: 'hi',
-      proofOfPayment: { txHash: '0xa' },
+      reviewFile: '{"a":1}',
     });
+  });
+
+  it('drops the Proof-of-Purchase column an unreleased build added', () => {
+    const path = join(mkdtempSync(join(tmpdir(), 'index-store-')), 'pop.db');
+    new IndexStore(path).close();
+    const db = new Database(path);
+    db.exec('ALTER TABLE reviews DROP COLUMN review_file');
+    db.exec('ALTER TABLE reviews ADD COLUMN proof_of_payment TEXT');
+    db.close();
+
+    new IndexStore(path).close();
+    const columns = (
+      new Database(path).prepare('PRAGMA table_info(reviews)').all() as {
+        name: string;
+      }[]
+    ).map((c) => c.name);
+    expect(columns).toContain('review_file');
+    expect(columns).not.toContain('proof_of_payment');
   });
 });
