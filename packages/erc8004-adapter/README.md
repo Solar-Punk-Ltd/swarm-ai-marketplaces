@@ -122,7 +122,7 @@ To discover all agents that have advertised a specific capability, use `findAgen
 
 ```typescript
 import { ethers } from 'ethers';
-import { SWARM_AI_CAPABLE } from '@solarpunk/erc8004-adapter/constants';
+import { SWARM_AI_CAPABLE } from '@solarpunk/erc8004-adapter';
 
 // Find all agents that have set the swarm_ai_capable metadata key
 const agents = await erc8004.identity.findAgentsWithMetadata(SWARM_AI_CAPABLE);
@@ -195,7 +195,7 @@ const prepared = await prepareReviewUpload({
 });
 
 // prepared.chunkAddresses → request envelopes from the marketplace (or use your own batch)
-await uploadReviewChunks(bee, prepared, (address) => envelopes[address]);
+await uploadReviewChunks(bee, prepared, (address) => envelopes[address], buyer.privateKey);
 
 const { feedbackIndex } = await erc8004.reputation.postFeedback({
   agentId,
@@ -347,37 +347,19 @@ pnpm --filter @solarpunk/erc8004-adapter create-agent \
 The `discover-agents` script queries the Identity Registry for every agent that has the `swarm_ai_capable` metadata flag set to `1`, then fetches each matching agent's card from Swarm and prints the full list as JSON. No Swarm upload or on-chain write is performed — the command is read-only.
 
 ```sh
-pnpm discover-agents [--privateKey "0x..."]
+pnpm discover-agents
 ```
 
-### Flags
-
-| Flag           | Required | Description                                                                                                                                            |
-| -------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `--privateKey` | No       | On-chain wallet private key — falls back to `PRIVATE_KEY` env var. Required in practice (used to initialize the provider/signer for contract queries). |
-
-When `PRIVATE_KEY` is already set in your `.env`, no flags are needed at all.
+It takes no flags and needs no private key — only an RPC endpoint (`RPC_URL`, default Base Sepolia).
 
 ### What it does
 
-1. Scans all `MetadataSet` events on the Identity Registry for the key `swarm_ai_capable`, deduplicating to the latest value per agent.
+1. Scans `MetadataSet` events on the Identity Registry for the key `swarm_ai_capable` over the last `RECENT_BLOCK_COUNT` (550,000) blocks, deduplicating to the latest value per agent. Agents flagged before that window are not listed; call `findAgentsWithMetadata(SWARM_AI_CAPABLE, fromBlock)` from code to search further back.
 2. Filters to agents whose value equals `1` (capability active).
 3. For each matching agent, fetches the Agent Card JSON from the Swarm feed URL stored on-chain.
 4. Prints a JSON array with one entry per agent: `agentId`, `agentURI`, and the full `agentCard` object.
 
 If a Swarm fetch fails for a specific agent (e.g. the card is temporarily unreachable), a warning is printed to stderr and `agentCard` is `null` for that entry — the rest of the results are still returned.
-
-### Example
-
-```sh
-pnpm discover-agents --privateKey "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
-```
-
-Or, with `PRIVATE_KEY` already in `.env`:
-
-```sh
-pnpm discover-agents
-```
 
 ### Output
 
@@ -432,15 +414,6 @@ Found 2 capable agent(s). Fetching agent cards…
 ### Running from the monorepo root
 
 ```sh
-pnpm --filter @solarpunk/erc8004-adapter discover-agents \
-  --privateKey "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
-```
-
-### Using env vars instead of flags
-
-With `PRIVATE_KEY` in your `.env`:
-
-```sh
 pnpm --filter @solarpunk/erc8004-adapter discover-agents
 ```
 
@@ -451,17 +424,16 @@ pnpm --filter @solarpunk/erc8004-adapter discover-agents
 The `get-agent` script fetches a single ERC-8004 agent by its NFT token ID. It reads the agent's URI directly from the Identity Registry and downloads the Agent Card from Swarm, returning a single JSON object. No Swarm upload or on-chain write is performed — the command is read-only.
 
 ```sh
-pnpm get-agent --agentId <id> [--privateKey "0x..."]
+pnpm get-agent --agentId <id>
 ```
 
 ### Flags
 
-| Flag           | Required | Description                                                                                                                                            |
-| -------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `--agentId`    | Yes      | The NFT token ID of the agent to look up (e.g. `5102`)                                                                                                 |
-| `--privateKey` | No       | On-chain wallet private key — falls back to `PRIVATE_KEY` env var. Required in practice (used to initialize the provider/signer for contract queries). |
+| Flag        | Required | Description                                            |
+| ----------- | -------- | ------------------------------------------------------ |
+| `--agentId` | Yes      | The NFT token ID of the agent to look up (e.g. `5102`) |
 
-When `PRIVATE_KEY` is already set in your `.env`, only `--agentId` is needed.
+No private key is needed — only an RPC endpoint (`RPC_URL`, default Base Sepolia). Unknown flags are rejected.
 
 ### What it does
 
@@ -472,12 +444,6 @@ When `PRIVATE_KEY` is already set in your `.env`, only `--agentId` is needed.
 If the Swarm fetch fails (e.g. the card is temporarily unreachable), a warning is printed to stderr and `agentCard` is `null` — the rest of the fields are still returned.
 
 ### Example
-
-```sh
-pnpm get-agent --agentId 5102 --privateKey "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
-```
-
-Or, with `PRIVATE_KEY` already in `.env`:
 
 ```sh
 pnpm get-agent --agentId 5102
@@ -518,14 +484,6 @@ If the `agentId` does not exist, the script exits with an error from the contrac
 pnpm --filter @solarpunk/erc8004-adapter get-agent --agentId 5102
 ```
 
-### Using env vars instead of flags
-
-With `PRIVATE_KEY` in your `.env`:
-
-```sh
-pnpm --filter @solarpunk/erc8004-adapter get-agent --agentId 5102
-```
-
 ---
 
 ## API Reference
@@ -547,10 +505,14 @@ interface ERC8004Config {
     identityRegistry?: string; // override deployed address
     reputationRegistry?: string;
   };
+  chainId?: bigint | number; // required for chains not listed above (must match if listed)
+  deployBlock?: number; // first block for event scans; default: chain default, else 0
 }
 ```
 
-Only `base-sepolia` has pre-configured contract addresses. For other chains, pass addresses via `config.contracts`.
+Only `base-sepolia` has pre-configured contract addresses. For `base` / `mainnet`, pass addresses via `config.contracts`. For any other `chain` name, see [Custom Chain / Local Node](#custom-chain--local-node).
+
+`createERC8004ClientFromProvider(config)` is the async variant: on an unlisted chain without `chainId` it reads the chain id from `config.provider.getNetwork()`.
 
 ---
 
@@ -559,17 +521,20 @@ Only `base-sepolia` has pre-configured contract addresses. For other chains, pas
 | Method                   | Signature                                                                        | Description                                                                                                                                                                                                                              |
 | ------------------------ | -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `register`               | `(agentURI: string, metadata?: MetadataEntry[]) → RegisterResult`                | Mints a new agent NFT with optional on-chain metadata. Returns `{ agentId, txHash }`.                                                                                                                                                    |
-| `getAgentURI`            | `(agentId: bigint) → string`                                                     | Reads the stored `bzz://` URI from the NFT.                                                                                                                                                                                              |
+| `getAgentURI`            | `(agentId: bigint) → string`                                                     | Reads the stored `agentURI` (the Agent Card feed URL) from the NFT.                                                                                                                                                                      |
 | `setAgentURI`            | `(agentId, newURI) → txHash`                                                     | Updates the URI. Owner/operator only.                                                                                                                                                                                                    |
 | `getOwner`               | `(agentId: bigint) → address`                                                    | Returns current NFT owner.                                                                                                                                                                                                               |
 | `setAgentWallet`         | `(agentId, wallet, deadline, sig) → txHash`                                      | Attaches a hot wallet for payments, keeping the agent NFT owner separate. Requires EIP-712 proof.                                                                                                                                        |
 | `signAgentWalletAuth`    | `(agentId, walletSigner, owner, ttl?) → WalletAuth`                              | The new wallet's consent for `setAgentWallet`: EIP-712 `AgentWalletSet(agentId, newWallet, owner, deadline)`, domain `ERC8004IdentityRegistry` v1, deadline ≤ 5 min. `agentWalletTypedData` returns the same data for signing elsewhere. |
 | `getAgentWallet`         | `(agentId: bigint) → address`                                                    | Returns the associated wallet, or zero address.                                                                                                                                                                                          |
+| `unsetAgentWallet`       | `(agentId: bigint) → txHash`                                                     | Clears the agent wallet. (The registry also clears it when the NFT is transferred.)                                                                                                                                                      |
 | `setMetadata`            | `(agentId, key, value: Uint8Array) → txHash`                                     | Stores arbitrary key/value bytes on-chain.                                                                                                                                                                                               |
 | `getMetadata`            | `(agentId, key) → Uint8Array`                                                    | Reads stored metadata bytes.                                                                                                                                                                                                             |
-| `getRegisteredAgents`    | `(fromBlock?, toBlock?) → { agentId, agentURI, owner }[]`                        | Returns all agents registered in the given block range by scanning `Registered` events.                                                                                                                                                  |
+| `getRegisteredAgents`    | `(fromBlock?, toBlock?) → { agentId, agentURI, owner }[]`                        | Returns all agents registered in the given block range by scanning `Registered` events. `fromBlock` defaults to `'recent'` (the last `RECENT_BLOCK_COUNT` = 550,000 blocks), as for the two metadata scans below.                        |
 | `getAgentsByMetadata`    | `(metadataKey, fromBlock?, toBlock?) → { agentId, rawValue: Uint8Array }[]`      | Returns all agents that had a given metadata key set, by scanning `MetadataSet` events. May include duplicates if a key was overwritten — filter to the latest entry per `agentId` or confirm with `getMetadata` for the current value.  |
 | `findAgentsWithMetadata` | `(metadataKey, fromBlock?, toBlock?) → { agentId, uri, rawValue: Uint8Array }[]` | Higher-level helper: scans `MetadataSet` events, deduplicates by `agentId` (latest event wins), and fetches the on-chain URI for each matching agent. Use `ethers.toBigInt(rawValue) === 1n` to filter for boolean-flag metadata keys.   |
+
+Getters: `contractAddress` (the IdentityRegistry address) and `networkChainId` (bigint) — together they form the CAIP-10 `agentRegistry` (`eip155:<chainId>:<address>`) written into the Agent Card's `registrations[]`.
 
 ---
 
@@ -617,17 +582,18 @@ interface PostFeedbackParams {
 
 Pure helpers plus Bee/chain-backed checks for the reputation layer (spec: repo-root `CLAUDE.md`).
 
-| Export                                                                                                      | Purpose                                                                                       |
-| ----------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| `reviewFeedTopic(agentId)`                                                                                  | Per-seller topic: `keccak256("swarm-ai-review.v1" ‖ agentId as uint256)`                      |
-| `encodeFeedbackURI` / `parseFeedbackURI`                                                                    | `swarm-feed://<owner>/<topic>/<index>`                                                        |
-| `feedIdentifier(topic, index)`                                                                              | `keccak256(topic ‖ index as 8-byte BE)` (bee-js 12 does not export its own)                   |
-| `buildReview` / `serializeReview` / `parseReview` / `reviewHash`                                            | Review file with a random salt, canonical JSON, keccak256                                     |
-| `prepareReviewUpload` / `uploadReviewChunks` / `nextFeedIndex`                                              | Build content chunks + the signed feed update offline; upload with per-address stamps         |
-| `verifyPoP(input, reader, config)` / `createPoPChainReader`                                                 | Proof-of-Purchase rules: settlement, payer, factory clone + terms, floor, PurchaseIntent ↔ tx |
-| `verifyReview(entry, { bee, config })`                                                                      | Feed signature, `feedbackHash`, JSON ↔ on-chain consistency                                   |
-| `findAnchoredPurchase(deps, params)`                                                                        | The buyer's non-revoked review already claiming a purchase (one review per purchase)          |
-| `signEnvelopeRequest` / `recoverEnvelopeRequestSigner` / `envelopeRequestDomain` / `isEnvelopeRequestFresh` | EIP-712 envelope request, bound to one marketplace                                            |
+| Export                                                                                                      | Purpose                                                                                                       |
+| ----------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `reviewFeedTopic(agentId)`                                                                                  | Per-seller topic: `keccak256("swarm-ai-review.v1" ‖ agentId as uint256)`                                      |
+| `encodeFeedbackURI` / `parseFeedbackURI`                                                                    | `swarm-feed://<owner>/<topic>/<index>`                                                                        |
+| `feedIdentifier(topic, index)`                                                                              | `keccak256(topic ‖ index as 8-byte BE)` (bee-js 12 does not export its own)                                   |
+| `buildReview` / `serializeReview` / `parseReview` / `reviewHash`                                            | Review file with a random salt, canonical JSON, keccak256                                                     |
+| `prepareReviewUpload` / `uploadReviewChunks` / `nextFeedIndex`                                              | Build content chunks + the signed feed update offline; upload with per-address stamps                         |
+| `verifyPoP(input, reader, config)` / `createPoPChainReader`                                                 | Proof-of-Purchase rules: settlement, payer, factory clone + terms, floor, PurchaseIntent ↔ tx                 |
+| `verifyReview(entry, { bee, config })`                                                                      | Feed signature, `feedbackHash`, JSON ↔ on-chain consistency                                                   |
+| `verifyReviewRecord(event, { bee, reader, config, revoked? })`                                              | Rule C for one entry: `verifyReview` then `verifyPoP` → `ReviewRecord` (`counted`; rule 4 left to the caller) |
+| `findAnchoredPurchase(deps, params)`                                                                        | The buyer's non-revoked review already claiming a purchase (one review per purchase)                          |
+| `signEnvelopeRequest` / `recoverEnvelopeRequestSigner` / `envelopeRequestDomain` / `isEnvelopeRequestFresh` | EIP-712 envelope request, bound to one marketplace                                                            |
 
 ---
 
@@ -644,13 +610,13 @@ import {
 } from '@solarpunk/erc8004-adapter';
 ```
 
-| Function                        | Description                                                                                                                                                                                                                                                |
-| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `generateAgentCard(params)`     | Creates an `AgentCard` object. `name`, `description`, `version`, and `services` are required. `type`, `active` and `x402Support` are optional and default when omitted. `capabilities` and `supportedTrust` are optional string arrays.                    |
-| `serializeAgentCard(card)`      | JSON-stringifies with 2-space indentation, encoding any `bigint` (e.g. `registrations[].agentId`) as a string. Use this as the content to upload to Swarm. `parseAgentCard` re-hydrates those strings back to `bigint` on read.                            |
-| `parseAgentCard(json)`          | Parses and validates a JSON string. Throws if `type` is not the ERC-8004 registration type string, or if `name`, `description`, `services`, `x402Support`, or `active` are missing or invalid. `registrations` is optional and may be absent or undefined. |
-| `uploadAgentCard(card, topic?)` | Uploads the card to a Swarm feed and returns `{ reference, url, feedUrl }`. Reads `BEE_FEED_PK`, `BEE_API_URL` and `BEE_POSTAGE_STAMP` from the environment. `feedUrl` always uses the public Swarm gateway.                                               |
-| `downloadAgentCard(agentURI)`   | Fetches and parses an Agent Card from a Swarm feed URL (the `agentURI` stored on-chain). Always resolves to the latest version of the card. Throws if the fetch fails or the response is not a valid Agent Card.                                           |
+| Function                                                           | Description                                                                                                                                                                                                                                                |
+| ------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `generateAgentCard(params)`                                        | Creates an `AgentCard` object. `name`, `description`, `version`, and `services` are required. `type`, `active` and `x402Support` are optional and default when omitted. `capabilities` and `supportedTrust` are optional string arrays.                    |
+| `serializeAgentCard(card)`                                         | JSON-stringifies with 2-space indentation, encoding any `bigint` (e.g. `registrations[].agentId`) as a string. Use this as the content to upload to Swarm. `parseAgentCard` re-hydrates those strings back to `bigint` on read.                            |
+| `parseAgentCard(json)`                                             | Parses and validates a JSON string. Throws if `type` is not the ERC-8004 registration type string, or if `name`, `description`, `services`, `x402Support`, or `active` are missing or invalid. `registrations` is optional and may be absent or undefined. |
+| `uploadAgentCard(card, topic?, beeApiUrl?, batchId?, privateKey?)` | Uploads the card to a Swarm feed and returns `{ reference, url, feedUrl }`. Omitted arguments fall back to `AGENT_CARD_TOPIC`, `BEE_API_URL`, `BEE_POSTAGE_STAMP` and `BEE_FEED_PK`. `feedUrl` always uses the public Swarm gateway.                       |
+| `downloadAgentCard(agentURI)`                                      | Fetches and parses an Agent Card from a Swarm feed URL (the `agentURI` stored on-chain). Always resolves to the latest version of the card. Throws if the fetch fails or the response is not a valid Agent Card.                                           |
 
 `uploadAgentCard` returns a `SwarmUploadResult`:
 
@@ -758,14 +724,14 @@ pnpm build
 pnpm test:sepolia
 ```
 
-Expected output:
+Expected output without `BEE_FEED_PK` (identity steps only):
 
 ```
 [Provider wallet] 0xProviderAddress
 [Balance] 0.05 ETH
 
 [Step 1: Generate Agent Card]
-[Agent Card] { name: 'Test Data Provider', ... }
+[Agent Card] { "name": "Test Data Provider", ... }
 [Agent Card round-trip] OK
 
 [Step 2: Upload Agent Card to Swarm]
@@ -778,40 +744,45 @@ Expected output:
 [Transaction] 0x...
 [On-chain URI] bzz://placeholder-...
 [On-chain owner] 0xProviderAddress
+[Test metadata value: ] Uint8Array(1) [ 1 ]
 
-✓ Steps completed successfully
-  agentId: 42
-  View on BaseScan: https://sepolia.basescan.org/tx/0x...
+[Step 3b: Populate registrations[] and re-upload card]
+[Updated Agent Card] { ..., "registrations": [{ "agentId": "42", "agentRegistry": "eip155:84532:0x8004A818..." }] }
+  Skipped re-upload — BEE_FEED_PK not set.
+
+[Query: agents with swarm_ai_capable metadata]
+[swarm_ai_capable agents found] 3
+[Agent cards] [ { agentId: '42', uri: '...' }, ... ]
+
+[Step 5: Publish a catalog with SwarmCatalogBuilder]
+  Skipped — BEE_FEED_PK not set (catalog feed signer required).
 ```
 
-With `BEE_FEED_PK` set, the full flow runs:
+With `BEE_FEED_PK` set, the card is uploaded and re-uploaded with `registrations[]`, and a demo catalog is published and read back:
 
 ```
 [Step 2: Upload Agent Card to Swarm]
   Uploading to Swarm feed...
 [Swarm reference] a1b2c3d4...
-[Feed URL] https://api.gateway.ethswarm.org/feeds/0xowneraddress/topichex...
-
-[Step 3: Register on-chain (Identity Registry)]
-  Sending transaction...
-[Registered agentId] 42
+[Feed URL] https://api.gateway.ethswarm.org/feeds/<owner>/<topic>
 ...
+[Re-uploaded card with registrations[]] OK
+...
+[Step 5: Publish a catalog with SwarmCatalogBuilder]
+[Staged item] { itemId: '...', name: '...' }
+[Catalog published] { catalogRoot: '...', ... }
 
-[Step 5: Post feedback (Reputation Registry)]
-  Sending transaction...
-[Feedback tx] 0x...
+[Step 6: Read catalog back from the feed]
+[Catalog feed root] ...
+[Catalog manifest paths] [ ... ]
 
-[Step 6: Calculate reputation]
-[Reputation] { agentId: '42', score: 90, feedbackCount: '1', reliable: false }
-
-✓ Steps completed successfully
-  agentId: 42
-  View on BaseScan: https://sepolia.basescan.org/tx/0x...
+  Browse it: set CATALOG_FEED_OWNER=0x... on x402-swarm-server, then
+  test the purchase flow with X402_TEST_ITEM_ID=<one of the itemIds above>.
 ```
 
-> The `reliable` flag requires `score >= 70` and at least **3** feedback entries. A single test submission will always show `reliable: false`.
+> The script does not post feedback (see above) and currently returns before Step 4 (`testPurchaseChallenge`, the x402 402-challenge check gated by `X402_TEST_ITEM_ID`). The reputation flow is covered by the Jest suite and by the `swarm-market-mcp` review tools.
 
-> The integration test typically completes in under 30 seconds on Base Sepolia, depending on network congestion. If it pauses silently after "Sending transaction...", the node is waiting for block confirmation — this is normal.
+> If the script pauses silently after "Sending transaction...", the node is waiting for block confirmation — this is normal.
 
 ### 4. Run unit tests
 
@@ -839,19 +810,36 @@ const erc8004 = createERC8004Client({
 });
 ```
 
-For fully custom chains not in the pre-configured list, pass any string as `chain` along with explicit `contracts` addresses:
+For fully custom chains not in the pre-configured list (`base-sepolia`, `base`, `mainnet`), pass any string as `chain` together with both `contracts` addresses and the chain id. The chain id goes into the EIP-712 domain and the CAIP-10 `agentRegistry` reference, so it has no default; `deployBlock` (first block for event scans) defaults to 0:
 
 ```typescript
 const erc8004 = createERC8004Client({
   provider,
   signer,
   chain: 'hardhat',
+  chainId: 31337,
+  deployBlock: 0, // optional
   contracts: {
     identityRegistry: '0x5FbDB2315678afecb367f032d93F642f64180aa3',
     reputationRegistry: '0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512',
   },
 });
 ```
+
+To take the chain id from the provider instead, use the async variant:
+
+```typescript
+import { createERC8004ClientFromProvider } from '@solarpunk/erc8004-adapter';
+
+const erc8004 = await createERC8004ClientFromProvider({
+  provider,
+  signer,
+  chain: 'hardhat',
+  contracts: { identityRegistry, reputationRegistry },
+});
+```
+
+Missing registry addresses, or a missing chain id on `createERC8004Client`, throw an error naming the config field to set. A `chainId` that contradicts a pre-configured `chain` also throws.
 
 ---
 

@@ -26,7 +26,7 @@ root only changes when the _catalog_ changes, not on every purchase.
 
 ```
 catalog feed ──► Mantaray root ──┬─► /catalog.jsonld
-(latest root)                    ├─► /items/{itemId}/item.jsonld
+(latest root)                    ├─► /items/{itemId}/item.jsonld  (+ inline list-view metadata)
                                  └─► /items/{itemId}/{sample}
 
 per-item state feed ──► CatalogItemState JSON  (actHistoryRef, granteeRef, …)
@@ -53,7 +53,8 @@ These constraints are load-bearing — the protocol depends on them:
   popularity channel.
 - **Two separate feed signers:** the catalog feed signer is a low-frequency **cold key**; the
   per-item state feed signer is a high-frequency **hot key** (it signs on every purchase). They
-  must not be the same key.
+  SHOULD be different keys so the cold key can stay offline; the builder only warns when they are
+  the same (acceptable for a single-operator setup).
 
 ## Installation
 
@@ -104,7 +105,7 @@ interface CatalogItem {
   payment: PaymentRequirements[]; // must be non-empty
   sample?: SampleSpec;
   license?: string; // URL or SPDX id (e.g. "MIT", "CC-BY-4.0")
-  tags?: string[];
+  tags?: string[]; // lowercase, unique
   version?: string;
   lifecycle: 'active' | 'deprecated' | 'retired';
   supersededBy?: string; // itemId, when deprecated
@@ -114,7 +115,7 @@ interface CatalogItem {
 
 interface SwarmStorage {
   reference: string; // 64-char hex, encrypted (ACT) content reference
-  contentSize?: number;
+  contentSize?: number; // written to item.jsonld storage when set
 }
 
 interface PaymentRequirements {
@@ -176,6 +177,7 @@ interface ActGrantResult {
   itemId: string;
   actHistoryRef: string;
   grantTo: string; // hex pubkey
+  grantorPublicKey?: string; // publisher Bee-node public key — the actPublisher a grantee needs to decrypt
   reference: string;
   txHash: string;
   grantedAt: string; // ISO 8601
@@ -204,13 +206,28 @@ the signed message; this package does not itself perform signing or verification
 ### Mantaray paths
 
 The `paths.ts` helpers are the single source of truth for the manifest layout, shared with the
-reader side so publisher and consumer never drift:
+reader side so publisher and consumer never drift. Paths are stored without a leading slash (the
+Swarm directory-upload convention, so leaves resolve as `/bzz/{root}/items/...`); the spec's
+`/items/...` notation names the namespace:
 
 ```ts
-itemManifestPath(itemId); // → "/items/{itemId}/item.jsonld"
-itemSamplePath(itemId, samplePath); // → "/items/{itemId}/{samplePath}"
-CATALOG_MANIFEST_PATH; // === "/catalog.jsonld"
+itemManifestPath(itemId); // → "items/{itemId}/item.jsonld"
+itemSamplePath(itemId, samplePath); // → "items/{itemId}/{samplePath}"
+CATALOG_MANIFEST_PATH; // === "catalog.jsonld"
 ```
+
+### Inline fork metadata (§5.5)
+
+Every `items/{itemId}/item.jsonld` fork carries, besides `Content-Type` / `Filename`, the
+nine §5.5 list-view keys: `swarm-cat:name`, `swarm-cat:contentType`, `swarm-cat:encodingFormat`,
+`swarm-cat:priceMinor` / `swarm-cat:priceAsset` (first payment entry), `swarm-cat:tags`
+(comma-separated, lowercase), `swarm-cat:dateAdded`, `swarm-cat:version` and
+`swarm-cat:lifecycle` (empty strings when unset). The spec names "the fork that points at
+`/items/{itemId}/`"; bee-js keeps metadata only on leaf forks, so it lives on the `item.jsonld`
+leaf. It is rebuilt from `item.jsonld` whenever that leaf is rewritten (publish, lifecycle change)
+and dropped with it on removal. `buildInlineMetadata(item)` / `inlineMetadataFromItemDoc(doc)`
+produce it; readers parse it with `parseInlineMetadata(node.metadata)`, which returns `null` for
+missing or incomplete metadata so they fall back to `item.jsonld` (authoritative on any mismatch).
 
 ### JSON-LD
 
@@ -249,10 +266,13 @@ CATALOG_FEED_TOPIC;
 // Per-item state feed topic, bound to its catalog owner + itemId.
 stateFeedTopic(catalogFeedOwner, itemId);
 
-// Read the catalog feed → bare 64-char hex Mantaray root. Throws if never published.
+// Read the catalog feed → bare 64-char hex Mantaray root. Throws if never published;
+// isFeedNotFound(err) is true only for that case (Bee 404), not for transient errors.
+// A payload that is not 64 hex chars throws a plain error (not a 404).
 await readCatalogFeedRoot(bee, catalogFeedOwner);
 
-// Read / write the per-item state. readItemState throws NoStateFeedError if uninitialized.
+// Read / write the per-item state. readItemState throws NoStateFeedError if uninitialized (404)
+// and rethrows any other error unchanged.
 // stateFeedOwner is the hot state-feed signer's EOA — it owns the feed; catalogFeedOwner only computes the topic.
 await readItemState(bee, catalogFeedOwner, itemId, stateFeedOwner);
 await writeItemState(bee, itemStateFeedSigner, catalogFeedOwner, state, postageBatchId);
@@ -295,41 +315,52 @@ const item: CatalogItem = {
 
 builder.stageItem(item); // validates now; throws on invalid input
 builder.stageSampleData(item.id, sampleBytes); // raw bytes for the sample asset
-builder.seedActState(item.id, { actHistoryRef, granteeRef }); // required for every priced item
+builder.seedActState(item.id, { actHistoryRef, granteeRef }); // required for a new item
 
 const { catalogRoot, feedUpdateTxId, stateFeeds } = await builder.publish();
 ```
 
 ### API
 
-| Method                                                | Purpose                                                                                                                                 |
-| ----------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `stageItem(item)`                                     | Queue an item for the next publish. Validates immediately and throws on invalid input.                                                  |
-| `stageRemove(itemId)`                                 | Queue removal of an item's `item.jsonld` from the catalog.                                                                              |
-| `stageLifecycle(itemId, lifecycle)`                   | Queue a lifecycle change for an item already in the catalog.                                                                            |
-| `stageSampleData(itemId, data)`                       | Provide raw sample bytes (`Uint8Array \| string`) to upload and link at `/items/{itemId}/{sample.path}`.                                |
-| `seedActState(itemId, { actHistoryRef, granteeRef })` | Provide the initial ACT refs for a priced item. **Required before `publish()` for every item with a non-empty `payment` array.**        |
-| `dryRun()`                                            | Compute the resulting Mantaray locally without uploading. Returns `{ root: '', manifest }` (root is empty because nothing is uploaded). |
-| `publish()`                                           | Upload everything and push the feed updates. Returns `{ catalogRoot, feedUpdateTxId, stateFeeds: { itemId, reference }[] }`.            |
+| Method                                                 | Purpose                                                                                                                                                                                                                                                              |
+| ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `stageItem(item)`                                      | Queue an item for the next publish. Validates immediately and throws on invalid input.                                                                                                                                                                               |
+| `stageRemove(itemId)`                                  | Queue removal of an item from the catalog: every fork under `/items/{itemId}/` (`item.jsonld` and samples). Unknown ids are skipped with a warning.                                                                                                                  |
+| `stageLifecycle(itemId, lifecycle, { supersededBy? })` | Queue a lifecycle change (§14.3) for an item already in the catalog: rewrites its `item.jsonld` (`lifecycle`, `dateModified`, `swarm-cat:supersededBy`) and pushes a state-feed update carrying its ACT refs forward. Moving back to `active` clears `supersededBy`. |
+| `stageSampleData(itemId, data)`                        | Provide raw sample bytes (`Uint8Array \| string`) to upload and link at `/items/{itemId}/{sample.path}`.                                                                                                                                                             |
+| `seedActState(itemId, { actHistoryRef, granteeRef })`  | Provide the initial ACT refs for a new item. **Required before `publish()` for an item with no state feed yet**; ignored for an item that already has one (its current refs are carried forward).                                                                    |
+| `dryRun()`                                             | Compute the resulting Mantaray locally without uploading. Returns `{ root: '', manifest }` (root is empty because nothing is uploaded).                                                                                                                              |
+| `publish()`                                            | Upload everything and push the feed updates. Returns `{ catalogRoot, feedUpdateTxId, stateFeeds: { itemId, reference }[] }`.                                                                                                                                         |
 
 ### What `publish()` does
 
 1. Apply any staged lifecycle changes to staged items.
-2. Verify every priced staged item has an ACT seed (throws if missing).
-3. Load the previous catalog Mantaray from the feed (copy-on-write), or start fresh if the feed has
-   never been published.
+2. Read the current state feed of every staged or lifecycle-changed item. A staged item with no
+   state feed must have an ACT seed (throws if missing). A transient read error throws — it is
+   never treated as "no state".
+3. Load the previous catalog Mantaray from the feed (copy-on-write), or start fresh only if the feed
+   has never been published (Bee 404). Any other read or load error throws; nothing is written.
 4. For each staged item: upload its sample bytes (if any) and its serialized `item.jsonld`, linking
-   both into the manifest.
-5. Apply staged removals and lifecycle-only changes.
+   both into the manifest (the `item.jsonld` fork with the §5.5 inline metadata).
+5. Apply staged removals (all `/items/{itemId}/` forks) and lifecycle-only changes (patched
+   `item.jsonld`).
 6. Serialize and upload `catalog.jsonld`.
 7. Save the Mantaray and capture the new root reference.
 8. Push the catalog feed update (bare 64-char hex root).
-9. Initialize/update each priced item's state feed from its ACT seed.
+9. Write the state feed of each staged and lifecycle-changed item. The state is re-read first: an
+   existing state keeps its `actHistoryRef` / `granteeRef` (advanced by purchases) and only
+   `lifecycle`, `version`, `catalogRootAtUpdate` and `dateModified` change; the ACT seed is used
+   only for an item with no state feed. A lifecycle-changed item without a state feed is updated in
+   the catalog only (warning).
+
+> Re-staging a live item with its original seed is safe: the seed is ignored, so buyers keep
+> access. No lock spans the state read and write, so a grant landing in that window can still be
+> overwritten; the purchase server's retry (§14.5) restores it.
 
 > **Caller responsibilities (not done by the builder).** You must, before staging: (a) upload the
 > priced content to Swarm and ACT-wrap it, then pass its reference as both `item.id` and
-> `item.storage.reference`; and (b) capture the initial `actHistoryRef` and `granteeRef` from the
-> ACT-wrapping step and pass them via `seedActState`. The builder takes pre-uploaded,
+> `item.storage.reference`; and (b) for a new item, capture the initial `actHistoryRef` and
+> `granteeRef` from the ACT-wrapping step and pass them via `seedActState`. The builder takes pre-uploaded,
 > ACT-protected content references — it does not perform encryption itself.
 
 ### Validation rules
@@ -343,10 +374,13 @@ const { catalogRoot, feedUpdateTxId, stateFeeds } = await builder.publish();
 - `width`/`height` are missing for `image` or `video`
 - `duration` is missing for `video` or `audio`
 - a URL-shaped field (`license`, `payment[].facilitator`) is not a valid URL
+- `tags` contain a duplicate (§6.3 MUST be unique; compared after lowercasing)
 
 `stageItem` **warns** (logs, does not throw) when:
 
 - `license` is missing
+- `tags` contain uppercase letters — they are lowercased (§6.3 lowercase tags)
+- a tag contains a comma (the inline `swarm-cat:tags` list is comma-separated)
 - `tags` exceed 20 entries (soft cap)
 - a priced item with amount ≥ 1,000,000 (≈ 1 USDC) has no `sample`
 
@@ -374,7 +408,7 @@ pnpm typecheck      # tsc --noEmit
 | ------------------------------ | ------------------------------------------------------------- |
 | `test/types.test.ts`           | Type shapes / discriminated-union assignability               |
 | `test/feeds.test.ts`           | Catalog feed constant, state feed topic derivation, feed read |
-| `test/jsonld.test.ts`          | `item.jsonld` / `catalog.jsonld` serialization + co-typing    |
+| `test/jsonld.test.ts`          | `item.jsonld` / `catalog.jsonld` serialization, inline meta   |
 | `test/state.test.ts`           | `readItemState` / `writeItemState` (incl. `NoStateFeedError`) |
 | `test/builder.test.ts`         | Staging, validation rules, warnings, `dryRun`                 |
 | `test/builder.publish.test.ts` | `publish()` happy path against the mocked Bee                 |

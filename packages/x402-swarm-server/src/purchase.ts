@@ -1,71 +1,31 @@
 import type { Request, Response } from 'express';
 import { Bee } from '@ethersphere/bee-js';
-import {
-  writeItemState,
-  type ActGrantResult,
-  type CatalogItemState,
-} from '@solarpunk/swarm-catalog';
+import type { ActGrantResult } from '@solarpunk/swarm-catalog';
 import { parseChainId, type ServerConfig } from './config.js';
 import { PurchaseError, sendError } from './errors.js';
 import { lookupItem, type CatalogLookup } from './catalog.js';
 import { decodeXPayment, verifyPurchaseIntent } from './intent.js';
-import { grantActAccess } from './act.js';
-import { FacilitatorClient } from './facilitator.js';
+import { GrantCoordinator } from './grants.js';
+import {
+  x402NetworkName,
+  type FacilitatorClient,
+  type MatchedPayment,
+  type SettleResult,
+} from './facilitator.js';
 import { Store } from './db.js';
 
 const DOMAIN_NAME = 'Swarm AI Data Exchange';
 const DOMAIN_VERSION = '1';
 
-const DEFAULT_STATE_FEED_RETRY = { attempts: 8, baseDelayMs: 500, maxDelayMs: 30_000 };
-
-const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
-
-// Advance the per-item state feed, retrying with exponential backoff until it converges (§14.1).
-// The ACT grant is already issued when this runs, so a failure never affects the consumer — but the
-// publisher's on-Swarm record MUST catch up, so we keep retrying. Never throws: on exhaustion it
-// logs `state_feed_failed` for operational follow-up. Durable retry across restarts is out of scope.
-async function persistStateWithRetry(
-  bee: Bee,
-  config: ServerConfig,
-  state: CatalogItemState,
-): Promise<void> {
-  const { attempts, baseDelayMs, maxDelayMs } = config.stateFeedRetry ?? DEFAULT_STATE_FEED_RETRY;
-  for (let attempt = 1; attempt <= attempts; attempt++) {
-    try {
-      await writeItemState(
-        bee,
-        config.itemStateFeedPk,
-        config.catalogFeedOwner,
-        state,
-        config.postageBatchId,
-      );
-      if (attempt > 1) {
-        console.info(`[state_feed] item ${state.itemId}: converged after ${attempt} attempts`);
-      }
-      return;
-    } catch (err) {
-      if (attempt === attempts) {
-        console.error(
-          `[state_feed_failed] item ${state.itemId}: exhausted ${attempts} attempts; ` +
-            `grant already issued, manual reconciliation required:`,
-          err,
-        );
-        return;
-      }
-      console.error(
-        `[state_feed] item ${state.itemId}: write attempt ${attempt}/${attempts} failed, retrying:`,
-        err,
-      );
-      await sleep(Math.min(baseDelayMs * 2 ** (attempt - 1), maxDelayMs));
-    }
-  }
-}
-
 interface Deps {
   bee: Bee;
   store: Store;
-  facilitator: FacilitatorClient;
+  // Facilitator client per URL (src/index.ts uses a caching FacilitatorPool).
+  facilitators: { get(url: string): FacilitatorClient };
   config: ServerConfig;
+  // Per-item grant + state-feed coordination. Share one instance per process (and per state-feed
+  // signer); defaults to a fresh one for this handler.
+  grants?: GrantCoordinator;
 }
 
 // The grantor public key is this publisher Bee node's own key (the ACT grantor returned to the
@@ -79,6 +39,61 @@ async function getGrantorPublicKey(bee: Bee): Promise<string> {
   // Swarm-Act-Publisher header.
   grantorPublicKeyCache = addresses.publicKey.toHex().replace(/^0x/, '');
   return grantorPublicKeyCache;
+}
+
+// The facilitator advertised for a payment entry in the 402 challenge. Verify and settle use the
+// same one: the catalog's own recommendation (§6.2) when present, else the configured default.
+function facilitatorUrlFor(p: { facilitator?: string }, config: ServerConfig): string {
+  return p.facilitator ?? config.facilitatorUrl;
+}
+
+// Normalize a secp256k1 public key (0x-optional; compressed 02/03||X, uncompressed 04||X||Y, or
+// raw X||Y) to its lowercase compressed form, so equal keys in different encodings compare equal.
+// Returns undefined for anything else.
+function compressedKey(key: string): string | undefined {
+  const hex = key.replace(/^0x/i, '').toLowerCase();
+  if (!/^[0-9a-f]+$/.test(hex)) return undefined;
+  if (hex.length === 66 && (hex.startsWith('02') || hex.startsWith('03'))) return hex;
+  const xy = hex.length === 130 && hex.startsWith('04') ? hex.slice(2) : hex;
+  if (xy.length !== 128) return undefined;
+  const yIsOdd = parseInt(xy.slice(-2), 16) % 2 === 1;
+  return (yIsOdd ? '03' : '02') + xy.slice(0, 64);
+}
+
+// The request body's granteePublicKey (§10.1) is informational: the grant always goes to the key
+// bound by the signed intent (§11.5 step 10). A body key that names a different key is rejected so
+// the buyer is never granted to a key other than the one it asked for.
+function checkBodyGrantee(body: unknown, intentKey: string): void {
+  const bodyKey = (body as { granteePublicKey?: unknown } | undefined)?.granteePublicKey;
+  if (bodyKey === undefined || bodyKey === null) return;
+  const same =
+    typeof bodyKey === 'string' &&
+    (bodyKey.replace(/^0x/i, '').toLowerCase() === intentKey.replace(/^0x/i, '').toLowerCase() ||
+      (compressedKey(bodyKey) !== undefined &&
+        compressedKey(bodyKey) === compressedKey(intentKey)));
+  if (!same) {
+    throw new PurchaseError(
+      'intent_malformed',
+      'Request body granteePublicKey does not match the signed PurchaseIntent granteePublicKey',
+      { bodyGranteePublicKey: bodyKey, intentGranteePublicKey: intentKey },
+    );
+  }
+}
+
+// X-Payment-Response (§10.1 Phase 3): base64 JSON x402 SettlementResponse.
+function paymentResponseHeader(
+  settle: SettleResult,
+  txHash: string,
+  matched: MatchedPayment,
+  payer: string,
+): string {
+  const body = {
+    success: true,
+    transaction: txHash,
+    network: settle.network ?? x402NetworkName(matched.network),
+    payer: settle.payer ?? payer,
+  };
+  return Buffer.from(JSON.stringify(body)).toString('base64');
 }
 
 // Phase 1 body: x402 v1 challenge with the EIP-712 domain in extra.purchaseIntentDomain (§10.2).
@@ -97,7 +112,7 @@ function buildChallenge(lookup: CatalogLookup, resource: string, config: ServerC
       mimeType: 'application/json',
       maxTimeoutSeconds: 600,
       extra: {
-        facilitator: p.facilitator ?? config.facilitatorUrl,
+        facilitator: facilitatorUrlFor(p, config),
         purchaseIntentVersion: '1',
         purchaseIntentDomain: {
           name: DOMAIN_NAME,
@@ -112,7 +127,8 @@ function buildChallenge(lookup: CatalogLookup, resource: string, config: ServerC
 
 // POST /v1/items/:itemId/purchase — three-phase flow (§10.1) with the 12-step verification (§11.5).
 export function purchaseHandler(deps: Deps) {
-  const { bee, store, facilitator, config } = deps;
+  const { bee, store, facilitators, config } = deps;
+  const grants = deps.grants ?? new GrantCoordinator(bee, config);
 
   return async (req: Request, res: Response): Promise<void> => {
     const itemId = req.params.itemId;
@@ -146,8 +162,22 @@ export function purchaseHandler(deps: Deps) {
         expectedPayTo: config.splitterAddress,
       });
 
-      // Step 8: Facilitator /verify.
-      const verifyResult = await facilitator.verify(envelope, matched, resource);
+      // The grant target is the intent's key; a conflicting body key is rejected (still reversible).
+      const granteePublicKey = envelope.payload.purchaseIntent.message.granteePublicKey;
+      checkBodyGrantee(req.body, granteePublicKey);
+
+      // Step 8: Facilitator /verify — at the facilitator the challenge advertised for this entry.
+      // Transport failures (HTTP error, unreachable facilitator, token-domain RPC read) are still
+      // a failed verification: nothing has been committed yet.
+      const facilitator = facilitators.get(facilitatorUrlFor(matched, config));
+      let verifyResult;
+      try {
+        verifyResult = await facilitator.verify(envelope, matched, resource);
+      } catch (err) {
+        throw new PurchaseError('payment_verify_failed', 'Facilitator verification failed', {
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      }
       if (!verifyResult.isValid) {
         throw new PurchaseError(
           'payment_verify_failed',
@@ -174,52 +204,51 @@ export function purchaseHandler(deps: Deps) {
       const txHash = settle.transaction;
       const settledAt = new Date().toISOString();
 
-      // Step 9 (cont): burn the nonce + write the purchase record (before the grant).
+      // Step 9 (cont): burn the nonce + write the purchase record (before the grant). A store
+      // failure here must not skip the grant: the buyer has paid, and §11.5 says the grant MUST
+      // follow a successful /settle. Log it for reconciliation (the txHash is in the log line).
       const nonce = envelope.payload.purchaseIntent.message.nonce;
-      store.recordNonce(nonce);
-      store.recordPurchase(consumerAddress, itemId, txHash, settledAt, matched.payTo);
-
-      // Step 10: issue the ACT grant (retryable — publisher MUST retry on failure).
-      const granteePublicKey = envelope.payload.purchaseIntent.message.granteePublicKey;
-      let grant;
       try {
-        grant = await grantActAccess(
-          bee,
-          config.postageBatchId,
-          lookup.state.granteeRef,
-          lookup.state.actHistoryRef,
-          granteePublicKey,
-        );
+        store.recordNonce(nonce);
+        store.recordPurchase(consumerAddress, itemId, txHash, settledAt, matched.payTo);
       } catch (err) {
-        throw new PurchaseError('act_grant_failed', 'ACT grant failed after settlement', {
-          reason: err instanceof Error ? err.message : String(err),
-        });
+        console.error(
+          `[purchase_record_failed] item ${itemId} tx ${txHash} consumer ${consumerAddress}: ` +
+            `store write failed after settlement; issuing the grant anyway:`,
+          err,
+        );
       }
-      const grantedAt = new Date().toISOString();
 
-      // Step 12: return the ActGrantResult. The grant is already issued, so the consumer has
-      // everything it needs; the state-feed write (step 11) MUST NOT delay or fail the response.
-      const result: ActGrantResult = {
-        itemId,
-        actHistoryRef: grant.actHistoryRef,
-        grantTo: granteePublicKey,
-        grantorPublicKey: await getGrantorPublicKey(bee),
-        reference: itemId,
-        txHash,
-        grantedAt,
-      };
-      res.status(200).json(result);
+      // Step 10: issue the ACT grant — serialized per item, from the latest known ACT state, and
+      // retried with backoff (§11.5: the publisher MUST retry). Throws `act_grant_failed` once the
+      // retry budget is spent.
+      const { grant, grantedAt } = await grants.grant(itemId, lookup.state, granteePublicKey);
 
-      // Step 11: advance the state feed after responding — non-fatal for the grant but MUST
-      // converge (§14.1), so retry with backoff. Runs post-response; retries never block the
-      // consumer. `...lookup.state` carries `catalogRootAtUpdate`/`version`/`lifecycle` forward.
-      const newState: CatalogItemState = {
-        ...lookup.state,
-        actHistoryRef: grant.actHistoryRef,
-        granteeRef: grant.granteeRef,
-        dateModified: grantedAt,
-      };
-      await persistStateWithRetry(bee, config, newState);
+      try {
+        // Step 12: return the ActGrantResult. The grant is already issued, so the consumer has
+        // everything it needs; the state-feed write (step 11) MUST NOT delay or fail the response.
+        const result: ActGrantResult = {
+          itemId,
+          actHistoryRef: grant.actHistoryRef,
+          grantTo: granteePublicKey,
+          grantorPublicKey: await getGrantorPublicKey(bee),
+          reference: itemId,
+          txHash,
+          grantedAt,
+        };
+        res.setHeader(
+          'X-Payment-Response',
+          paymentResponseHeader(settle, txHash, matched, consumerAddress),
+        );
+        res.status(200).json(result);
+      } finally {
+        // Step 11: advance the state feed after responding (and even if building the response
+        // failed: the grant exists) — non-fatal for the grant but MUST converge (§14.1), so retry
+        // with backoff. Writes are ordered per item and always carry the latest granted state, so
+        // an overlapping purchase's older state never overwrites a newer one. Runs outside the
+        // grant lock; retries never block any consumer.
+        await grants.persist(itemId);
+      }
     } catch (err) {
       sendError(res, err);
     }

@@ -159,7 +159,7 @@ export class ReviewIndexer {
       return;
     }
     const comment = result.review.comment ?? null;
-    const reviewFile = new TextDecoder().decode(result.bytes);
+    const reviewFile = result.bytes; // kept byte for byte
     if (!pop.valid) {
       store.markVerified(key, {
         status: 'invalid',

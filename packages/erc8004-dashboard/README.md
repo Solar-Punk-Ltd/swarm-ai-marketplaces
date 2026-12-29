@@ -4,7 +4,7 @@ React + Vite app that discovers SwarmAI-capable agents registered on the ERC-800
 
 ## Prerequisites
 
-- Node.js 20+
+- Node.js 22+
 - [pnpm](https://pnpm.io/) (the monorepo uses pnpm workspaces)
 
 ## Running the dev server
@@ -13,7 +13,7 @@ From the **monorepo root**:
 
 ```sh
 pnpm install
-pnpm --filter @solarpunk/frontend dev
+pnpm --filter @solarpunk/erc8004-dashboard dev
 ```
 
 Or from this directory:
@@ -37,17 +37,19 @@ The app is served at `http://localhost:5173` by default.
 
 1. **Agent discovery** — on load, the app queries the ERC-8004 Identity Registry on Base Sepolia for agents that have the `SwarmAICapable` metadata flag set to `1`.
 2. **Card fetching** — for each discovered agent the `agentURI` (a Swarm feed URL) is used to download the latest `AgentCard` JSON directly from the Swarm gateway. Cards load progressively; the list appears immediately while individual cards fill in.
-3. **Display** — each card shows the agent name, description, active/inactive status, x402 payment support, services, capabilities, and supported trust mechanisms.
+3. **Display** — each card shows the agent name, description, active/inactive status, x402 payment support, services, capabilities, and supported trust mechanisms. When the card has a `swarm-ai-catalog` service (the catalog feed owner), a **Browse Catalog** button opens the catalogue feed browser; browsing is free, so no x402 endpoint is needed (it is passed along when present).
+4. **Reputation** — when `VITE_MARKETPLACE_SERVICE_URL` is set, each card shows the seller's score, review count and last review date from the marketplace-service indexer (`GET /v1/sellers/:agentId/reputation`). Only reviews anchored on-chain with a valid Proof-of-Purchase count. Display only: the indexer is a cache, and buyer agents re-verify against the chain. Unset or unreachable → nothing is shown; the service must list this app's origin in `CORS_ALLOWED_ORIGINS`.
 
 ## Configuration
 
-The RPC endpoint is set in [`src/constants.ts`](src/constants.ts):
+Set these in a `.env` file in this directory (Vite reads `VITE_*` variables at build time):
 
-```ts
-export const RPC_URL = 'https://sepolia.base.org';
-```
+| Variable                       | Default                    | Purpose                                                                             |
+| ------------------------------ | -------------------------- | ----------------------------------------------------------------------------------- |
+| `VITE_RPC_URL`                 | `https://sepolia.base.org` | Base Sepolia JSON-RPC endpoint (use an Alchemy / Infura URL if you hit rate limits) |
+| `VITE_MARKETPLACE_SERVICE_URL` | _(unset)_                  | marketplace-service base URL for seller reputation; unset hides reputation          |
 
-Swap this for any Base Sepolia-compatible JSON-RPC URL (e.g. an Alchemy or Infura endpoint) if you hit rate limits.
+Both are read in [`src/constants.ts`](src/constants.ts).
 
 ## Notes
 

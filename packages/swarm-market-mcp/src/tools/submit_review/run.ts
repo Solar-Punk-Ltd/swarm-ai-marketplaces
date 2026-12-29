@@ -52,8 +52,8 @@ export interface SubmitReviewDeps {
     clientAddress: string;
     proofOfPayment: ProofOfPayment;
   }): Promise<PoPResult>;
+  /** The buyer's live review citing the purchase, under any agent (shared splitters). */
   findAnchoredPurchase(params: {
-    agentId: bigint;
     clientAddress: string;
     txHash: string;
     fromBlock: number;
@@ -107,16 +107,16 @@ export async function runSubmitReview(
     });
   }
 
-  // The chain decides, not the local state (it may be stale, e.g. revoked from elsewhere).
+  // The chain decides, not the local state (it may be stale, e.g. revoked from elsewhere). One
+  // review per purchase across every agent sharing the seller's splitter, so search them all.
   const anchored = await deps.findAnchoredPurchase({
-    agentId,
     clientAddress: wallet.address,
     txHash: purchase.txHash,
     fromBlock: pop.settlementBlock,
   });
   if (anchored) {
     store.markAnchored(purchase.txHash, {
-      agentId: agentId.toString(),
+      agentId: anchored.event.agentId.toString(), // may be a sibling agent of the same seller
       feedbackIndex: anchored.event.feedbackIndex.toString(),
       feedbackUri: anchored.event.feedbackURI,
       feedbackHash: anchored.event.feedbackHash,
@@ -124,7 +124,10 @@ export async function runSubmitReview(
     throw new ReviewToolError(
       'already_reviewed',
       'This purchase already has a live review. Revoke it first to replace it.',
-      { feedbackIndex: anchored.event.feedbackIndex.toString() },
+      {
+        agentId: anchored.event.agentId.toString(),
+        feedbackIndex: anchored.event.feedbackIndex.toString(),
+      },
     );
   }
 
@@ -268,14 +271,54 @@ async function publishReview(
   };
 }
 
-/** Signed envelope request; waits (bounded) while the seller's new batch becomes usable. */
+/**
+ * Marketplace-service ApiError codes passed through 1:1 (spec step 6). Any other refusal (e.g. a
+ * non-JSON error page) becomes `envelope_denied`.
+ */
+const SERVICE_ERROR_CODES = new Set([
+  'bad_request',
+  'bad_request_signature',
+  'request_expired',
+  'pop_invalid',
+  'pop_already_claimed',
+  'too_many_chunks',
+  'envelope_quota_exceeded',
+  'batch_unavailable',
+  'internal_error',
+]);
+
+/** Shortest wait between batch_unavailable retries, whatever `retryAfter` says (0 or missing). */
+export const MIN_BATCH_RETRY_MS = 1_000;
+
+/**
+ * Envelopes for every chunk, in requests of at most `maxChunksPerRequest` addresses (each signed
+ * separately, same purchase), merged into one map. Waits (bounded in total) while the seller's
+ * new batch becomes usable.
+ */
 async function requestEnvelopes(
   deps: SubmitReviewDeps,
   ctx: { agentId: bigint; proofOfPayment: ProofOfPayment; review: ReviewMarketplaceConfig },
   chunkAddresses: string[],
 ): Promise<Map<string, EnvelopeWithBatchId>> {
+  const max = deps.terms.maxChunksPerRequest;
+  const size = Number.isInteger(max) && max > 0 ? max : chunkAddresses.length;
+  const envelopes = new Map<string, EnvelopeWithBatchId>();
+  const wait = { ms: 0 };
+  for (let i = 0; i < chunkAddresses.length; i += size) {
+    const part = await requestEnvelopeBatch(deps, ctx, chunkAddresses.slice(i, i + size), wait);
+    for (const [address, envelope] of part) envelopes.set(address, envelope);
+  }
+  return envelopes;
+}
+
+/** One signed envelope request; `wait.ms` is the batch_unavailable wait shared by the call. */
+async function requestEnvelopeBatch(
+  deps: SubmitReviewDeps,
+  ctx: { agentId: bigint; proofOfPayment: ProofOfPayment; review: ReviewMarketplaceConfig },
+  chunkAddresses: string[],
+  wait: { ms: number },
+): Promise<Map<string, EnvelopeWithBatchId>> {
   const domain = envelopeRequestDomain(ctx.review.chainId, ctx.review.splitterFactory);
-  let waitedMs = 0;
   for (;;) {
     const timestamp = deps.nowSeconds();
     const signature = await signEnvelopeRequest(deps.wallet, domain, {
@@ -295,23 +338,20 @@ async function requestEnvelopes(
       return new Map(res.envelopes.map((e) => [e.address, envelopeFromWire(e)]));
     }
 
-    const retryAfter = Number(res.error.details?.retryAfter ?? 0);
-    if (
-      res.error.error === 'batch_unavailable' &&
-      waitedMs + retryAfter * 1000 <= MAX_BATCH_WAIT_MS
-    ) {
-      await deps.sleep(retryAfter * 1000);
-      waitedMs += retryAfter * 1000;
-      continue;
+    if (res.error.error === 'batch_unavailable') {
+      const retryAfter = Number(res.error.details?.retryAfter);
+      const delayMs = Math.max(
+        MIN_BATCH_RETRY_MS,
+        Number.isFinite(retryAfter) ? retryAfter * 1000 : 0,
+      );
+      if (wait.ms + delayMs <= MAX_BATCH_WAIT_MS) {
+        await deps.sleep(delayMs);
+        wait.ms += delayMs;
+        continue;
+      }
     }
 
-    const passthrough = [
-      'pop_invalid',
-      'pop_already_claimed',
-      'envelope_quota_exceeded',
-      'batch_unavailable',
-    ];
-    const code = passthrough.includes(res.error.error) ? res.error.error : 'envelope_denied';
+    const code = SERVICE_ERROR_CODES.has(res.error.error) ? res.error.error : 'envelope_denied';
     const hint =
       code === 'envelope_quota_exceeded' || code === 'envelope_denied'
         ? ' Retry with postageBatchId to pay for storage yourself.'

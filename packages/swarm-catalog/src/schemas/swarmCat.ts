@@ -29,3 +29,14 @@ export const SWARM_CAT_PARAMETERS = 'swarm-cat:parameters';
 export const SWARM_CAT_SUPERSEDED_BY = 'swarm-cat:supersededBy';
 export const SWARM_CAT_ITEM_COUNT = 'swarm-cat:itemCount';
 export const SWARM_CAT_PROTOCOL_VERSION_PROP = 'swarm-cat:protocolVersion';
+
+// Inline Mantaray fork metadata keys (§5.5): advisory list-view cache on each item's fork.
+export const SWARM_CAT_INLINE_NAME = 'swarm-cat:name';
+export const SWARM_CAT_INLINE_CONTENT_TYPE = 'swarm-cat:contentType';
+export const SWARM_CAT_INLINE_ENCODING_FORMAT = 'swarm-cat:encodingFormat';
+export const SWARM_CAT_INLINE_PRICE_MINOR = 'swarm-cat:priceMinor';
+export const SWARM_CAT_INLINE_PRICE_ASSET = 'swarm-cat:priceAsset';
+export const SWARM_CAT_INLINE_TAGS = 'swarm-cat:tags';
+export const SWARM_CAT_INLINE_DATE_ADDED = 'swarm-cat:dateAdded';
+export const SWARM_CAT_INLINE_VERSION = 'swarm-cat:version';
+export const SWARM_CAT_INLINE_LIFECYCLE = 'swarm-cat:lifecycle';

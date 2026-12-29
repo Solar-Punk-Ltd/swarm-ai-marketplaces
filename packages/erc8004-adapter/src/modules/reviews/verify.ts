@@ -112,8 +112,9 @@ export interface AnchoredReview {
 /**
  * The buyer's non-revoked review that already claims `txHash`, or null (PoP rule 4).
  *
- * Only the payer's own entries can claim a purchase, so the scan is filtered by `clientAddress`.
- * `feedbackURI` exists only in the event, so this must scan logs: start at the settlement block
+ * Only the payer's own entries can claim a purchase, so the scan is filtered by `clientAddress`;
+ * pass no `agentId` to search the payer's reviews of every agent (one review per purchase even
+ * when several agents share the seller's splitter). `feedbackURI` exists only in the event, so this must scan logs: start at the settlement block
  * (nothing can cite a purchase before it happened) and page with `chunkSize`.
  */
 export async function findAnchoredPurchase(
@@ -122,19 +123,24 @@ export async function findAnchoredPurchase(
     bee: Bee;
     config: Pick<ReviewMarketplaceConfig, 'chainId' | 'identityRegistry'>;
   },
-  params: { agentId: bigint; clientAddress: string; txHash: string } & LogQueryOptions,
+  // `agentId` omitted or null = the buyer's reviews of every agent: agents of one seller share a
+  // splitter, and a purchase still gets one review across all of them.
+  params: { agentId?: bigint | null; clientAddress: string; txHash: string } & LogQueryOptions,
 ): Promise<AnchoredReview | null> {
+  const agentId = params.agentId ?? null;
   const [events, revocations] = await Promise.all([
-    deps.reputation.getNewFeedbackEvents(params.agentId, params),
-    deps.reputation.getFeedbackRevokedEvents(params.agentId, params),
+    deps.reputation.getNewFeedbackEvents(agentId, params),
+    deps.reputation.getFeedbackRevokedEvents(agentId, params),
   ]);
-  const revoked = new Set(revocations.map((r) => r.feedbackIndex));
+  // Feedback indexes count per (agent, client), so key revocations by both.
+  const key = (e: { agentId: bigint; feedbackIndex: bigint }) => `${e.agentId}:${e.feedbackIndex}`;
+  const revoked = new Set(revocations.map(key));
 
   const ordered = [...events].sort(
     (a, b) => a.blockNumber - b.blockNumber || a.logIndex - b.logIndex,
   );
   for (const event of ordered) {
-    if (revoked.has(event.feedbackIndex)) continue;
+    if (revoked.has(key(event))) continue;
     const result = await verifyReview(event, deps);
     // An entry whose content can't be fetched or doesn't match cites nothing.
     if (!result.valid) continue;

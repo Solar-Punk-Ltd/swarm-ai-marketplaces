@@ -1,8 +1,14 @@
 import { Bee, MantarayNode, PrivateKey } from '@ethersphere/bee-js';
-import { CATALOG_FEED_TOPIC, readCatalogFeedRoot } from './feeds';
+import { CATALOG_FEED_TOPIC, isFeedNotFound, readCatalogFeedRoot } from './feeds';
 import { itemManifestPath, itemSamplePath, CATALOG_MANIFEST_PATH } from './paths';
-import { serializeItem, serializeCatalog, type CatalogMeta } from './jsonld';
-import { writeItemState } from './state';
+import {
+  serializeItem,
+  serializeCatalog,
+  inlineMetadataFromItemDoc,
+  type CatalogMeta,
+} from './jsonld';
+import { NoStateFeedError, readItemState, writeItemState } from './state';
+import { SWARM_CAT_SUPERSEDED_BY } from './schemas/swarmCat';
 import { LIFECYCLE_VALUES } from './types';
 import type {
   CatalogItem,
@@ -32,6 +38,12 @@ interface ActSeed {
   granteeRef: string;
 }
 
+// A queued lifecycle transition (§14.3). supersededBy names the replacement item, if any.
+interface LifecycleChange {
+  lifecycle: Lifecycle;
+  supersededBy?: string;
+}
+
 export class SwarmCatalogBuilder {
   private readonly bee: Bee;
   private readonly catalogFeedSigner: FeedSigner;
@@ -39,11 +51,14 @@ export class SwarmCatalogBuilder {
   private readonly postageBatchId: string;
   // Derived from catalogFeedSigner — used as the catalog feed owner address for state feed topics.
   private readonly catalogFeedOwner: string;
+  // Derived from itemStateFeedSigner — the owner the per-item state feeds are read from.
+  private readonly stateFeedOwner: string;
 
   private staged = new Map<string, CatalogItem>();
   private removals = new Set<string>();
-  private lifecycleChanges = new Map<string, Lifecycle>();
+  private lifecycleChanges = new Map<string, LifecycleChange>();
   // Prototype extension: ACT history and grantee refs from caller's ACT wrapping step.
+  // Only used for items with no state feed yet; an existing state is always carried forward.
   private actSeeds = new Map<string, ActSeed>();
   // Prototype extension: sample bytes to upload during publish().
   private sampleData = new Map<string, Uint8Array | string>();
@@ -62,8 +77,8 @@ export class SwarmCatalogBuilder {
     // different topics, so a shared key does not cause a Swarm collision — it only collapses that
     // cold/hot security boundary. Allowed (warn, do not throw) for single-operator setups.
     this.catalogFeedOwner = feedSignerAddress(opts.catalogFeedSigner, 'catalogFeedSigner');
-    const stateFeedOwner = feedSignerAddress(opts.itemStateFeedSigner, 'itemStateFeedSigner');
-    if (this.catalogFeedOwner.toLowerCase() === stateFeedOwner.toLowerCase()) {
+    this.stateFeedOwner = feedSignerAddress(opts.itemStateFeedSigner, 'itemStateFeedSigner');
+    if (this.catalogFeedOwner.toLowerCase() === this.stateFeedOwner.toLowerCase()) {
       console.warn(
         '[swarm-catalog] catalogFeedSigner and itemStateFeedSigner are the same key. The catalog ' +
           '(cold) and state (hot) feeds will share one signer — acceptable for a single-operator ' +
@@ -74,24 +89,36 @@ export class SwarmCatalogBuilder {
 
   // Queue an item for the next publish. Validates immediately; throws on invalid input.
   stageItem(input: CatalogItem): void {
-    validateItem(input);
-    warnItem(input);
-    this.staged.set(input.id, input);
+    const item = normalizeTags(input);
+    validateItem(item);
+    warnItem(item);
+    this.staged.set(item.id, item);
   }
 
-  // Queue removal of an item from the catalog Mantaray.
+  // Queue removal of an item from the catalog Mantaray: every fork under /items/{itemId}/
+  // (item.jsonld and sample leaves) is dropped.
   stageRemove(itemId: string): void {
     this.removals.add(itemId);
   }
 
-  // Queue a lifecycle change for an item already in the catalog.
-  // If the item is also staged, the staged item's lifecycle takes precedence.
-  stageLifecycle(itemId: string, lifecycle: Lifecycle): void {
-    this.lifecycleChanges.set(itemId, lifecycle);
+  // Queue a lifecycle change (§14.3) for an item already in the catalog. publish() rewrites its
+  // item.jsonld (lifecycle, dateModified, optional swarm-cat:supersededBy) and pushes a state-feed
+  // update carrying the current ACT refs forward. Moving back to "active" clears supersededBy.
+  // If the item is also staged, the change is applied to the staged item instead.
+  stageLifecycle(itemId: string, lifecycle: Lifecycle, opts: { supersededBy?: string } = {}): void {
+    if (!LIFECYCLE_VALUES.includes(lifecycle)) {
+      throw new Error(`stageLifecycle: invalid lifecycle "${lifecycle}" (id: ${itemId})`);
+    }
+    if (opts.supersededBy === itemId) {
+      throw new Error(`stageLifecycle: an item cannot supersede itself (id: ${itemId})`);
+    }
+    this.lifecycleChanges.set(itemId, { lifecycle, supersededBy: opts.supersededBy });
   }
 
   // Prototype extension: provide the initial ACT history and grantee refs for a staged item.
-  // Must be called before publish() for every priced item (payment array non-empty).
+  // Required before publish() only for items with no state feed yet (first publish). An item that
+  // already has a state feed keeps its current refs — they advance with every purchase, so
+  // re-seeding them would revoke buyers' access — and any seed given for it is ignored.
   // In a full spec implementation the builder would handle ACT wrapping itself.
   seedActState(itemId: string, state: ActSeed): void {
     this.actSeeds.set(itemId, state);
@@ -128,11 +155,11 @@ export class SwarmCatalogBuilder {
       if (item.sample && this.sampleData.has(itemId)) {
         node.addFork(itemSamplePath(itemId, item.sample.path), placeholder, null);
       }
-      node.addFork(itemManifestPath(itemId), placeholder, null);
+      node.addFork(itemManifestPath(itemId), placeholder, itemForkMetadata(serializeItem(item)));
     }
     for (const itemId of this.removals) {
       if (this.staged.has(itemId)) continue;
-      node.removeFork(itemManifestPath(itemId));
+      removeItemForks(node, itemId);
     }
     node.addFork(CATALOG_MANIFEST_PATH, placeholder, null);
     return { root: '', manifest: node };
@@ -142,30 +169,51 @@ export class SwarmCatalogBuilder {
   // Maps to spec §12.2 steps 3–8 (steps 1–2 are delegated to the caller).
   async publish(): Promise<PublishResult> {
     // Apply pending lifecycle changes to staged items before validation.
-    for (const [itemId, lifecycle] of this.lifecycleChanges) {
+    for (const [itemId, change] of this.lifecycleChanges) {
       const staged = this.staged.get(itemId);
       if (staged) {
-        this.staged.set(itemId, { ...staged, lifecycle });
+        const supersededBy =
+          change.supersededBy ?? (change.lifecycle === 'active' ? undefined : staged.supersededBy);
+        this.staged.set(itemId, { ...staged, lifecycle: change.lifecycle, supersededBy });
       }
     }
 
-    // All staged items are priced (validateItem rejects empty payment) and must have an ACT seed
-    // before we can write state feeds.
-    for (const [itemId] of this.staged) {
-      if (!this.actSeeds.has(itemId)) {
+    // All staged items are priced (validateItem rejects empty payment), so each needs ACT refs
+    // for its state feed: the current ones from its existing state feed, or — for an item with no
+    // state yet — the caller's seed. Read before anything is uploaded so a missing seed or an
+    // unreachable state feed fails the publish with nothing written. A transient read error is
+    // rethrown, never treated as "no state" (falling back to the seed would revoke buyers).
+    // Lifecycle-only items are probed too, so their state-feed update (step 8) is not the first
+    // place an unreachable state feed shows up.
+    for (const itemId of new Set([...this.staged.keys(), ...this.lifecycleChanges.keys()])) {
+      const prior = await this.readCurrentState(itemId);
+      if (this.staged.has(itemId) && !prior && !this.actSeeds.has(itemId)) {
         throw new Error(
-          `Missing ACT seed for priced item "${itemId}". Call seedActState() before publish().`,
+          `Missing ACT seed for priced item "${itemId}": it has no state feed yet. ` +
+            'Call seedActState() before publish().',
         );
       }
     }
 
-    // Step 5 (§12.2): Load previous catalog Mantaray (copy-on-write) or start fresh.
-    let manifest: MantarayNode;
+    // Step 5 (§12.2): Load previous catalog Mantaray (copy-on-write), or start fresh only if the
+    // catalog feed has never been published. Any other read failure aborts the publish — starting
+    // from an empty Mantaray would publish a catalog that silently drops every existing item.
+    let prevRoot: string | null;
     try {
-      const prevRoot = await readCatalogFeedRoot(this.bee, this.catalogFeedOwner);
+      prevRoot = await readCatalogFeedRoot(this.bee, this.catalogFeedOwner);
+    } catch (err) {
+      if (!isFeedNotFound(err)) {
+        throw new Error(
+          `Could not read the current catalog feed; nothing was published: ${(err as Error).message}`,
+        );
+      }
+      prevRoot = null;
+    }
+    let manifest: MantarayNode;
+    if (prevRoot) {
       manifest = await MantarayNode.unmarshal(this.bee, prevRoot);
       await manifest.loadRecursively(this.bee);
-    } catch {
+    } else {
       manifest = new MantarayNode();
     }
 
@@ -186,7 +234,7 @@ export class SwarmCatalogBuilder {
         );
       }
 
-      // Step 4: Serialize and upload item.jsonld. Inline fork metadata (§5.5) is empty for prototype.
+      // Step 4: Serialize and upload item.jsonld. Its fork carries the §5.5 inline metadata.
       const itemJsonLd = serializeItem(item);
       const itemJsonLdBytes = JSON.stringify(itemJsonLd, null, 2);
       const itemResult = await this.bee.uploadData(this.postageBatchId, itemJsonLdBytes);
@@ -194,39 +242,47 @@ export class SwarmCatalogBuilder {
         manifest,
         itemManifestPath(itemId),
         itemResult.reference.toString(),
-        forkMetadata(JSONLD_CONTENT_TYPE, 'item.jsonld'),
+        itemForkMetadata(itemJsonLd),
       );
     }
 
-    // Process removals: remove item.jsonld fork from Mantaray.
+    // Process removals: drop every fork under /items/{itemId}/ (item.jsonld and samples).
     for (const itemId of this.removals) {
-      manifest.removeFork(itemManifestPath(itemId));
+      if (removeItemForks(manifest, itemId) === 0) {
+        console.warn(`[swarm-catalog] Removal of unknown item ${itemId}, nothing to remove`);
+      }
     }
 
-    // Process lifecycle changes for items NOT in the staged set.
+    // Process lifecycle changes for items NOT in the staged set (§14.3 step 1).
     // Prototype limitation: in-place Mantaray update requires downloading and re-uploading item.jsonld.
-    for (const [itemId, lifecycle] of this.lifecycleChanges) {
+    // Errors propagate: the catalog feed is not updated yet, so a failed patch publishes nothing.
+    const lifecycleUpdated: string[] = [];
+    for (const [itemId, change] of this.lifecycleChanges) {
       if (this.staged.has(itemId)) continue; // already handled above
       const node = manifest.find(itemManifestPath(itemId));
       if (!node || !node.targetAddress || node.targetAddress.every((b) => b === 0)) {
         console.warn(`[swarm-catalog] Lifecycle change for unknown item ${itemId}, skipping`);
         continue;
       }
-      try {
-        const existing = await this.bee.downloadData(node.targetAddress);
-        const parsed = JSON.parse(existing.toUtf8()) as Record<string, unknown>;
-        parsed['lifecycle'] = lifecycle;
-        const updated = JSON.stringify(parsed, null, 2);
-        const updatedResult = await this.bee.uploadData(this.postageBatchId, updated);
-        upsertFork(
-          manifest,
-          itemManifestPath(itemId),
-          updatedResult.reference.toString(),
-          forkMetadata(JSONLD_CONTENT_TYPE, 'item.jsonld'),
-        );
-      } catch (err) {
-        console.warn(`[swarm-catalog] Failed to update lifecycle for ${itemId}, skipping:`, err);
+      const existing = await this.bee.downloadData(node.targetAddress);
+      const parsed = JSON.parse(existing.toUtf8()) as Record<string, unknown>;
+      parsed['lifecycle'] = change.lifecycle;
+      if (change.supersededBy) {
+        parsed[SWARM_CAT_SUPERSEDED_BY] = change.supersededBy;
+      } else if (change.lifecycle === 'active') {
+        delete parsed[SWARM_CAT_SUPERSEDED_BY];
       }
+      parsed['dateModified'] = now;
+      const updated = JSON.stringify(parsed, null, 2);
+      const updatedResult = await this.bee.uploadData(this.postageBatchId, updated);
+      // Rebuilt from the patched document, so the inline lifecycle follows the change.
+      upsertFork(
+        manifest,
+        itemManifestPath(itemId),
+        updatedResult.reference.toString(),
+        itemForkMetadata(parsed),
+      );
+      lifecycleUpdated.push(itemId);
     }
 
     // Upload catalog.jsonld (collection-level metadata). itemCount is the catalog-wide total,
@@ -251,17 +307,55 @@ export class SwarmCatalogBuilder {
     const feedResult = await catalogFeedWriter.uploadPayload(this.postageBatchId, catalogRoot);
     const feedUpdateTxId = feedResult.reference.toString();
 
-    // Step 8 (§12.2): Initialize per-item state feeds for staged items.
+    // Step 8 (§12.2) / §14.3 step 3: write per-item state feeds — initialize them for new items,
+    // update lifecycle/version/catalogRootAtUpdate for items that already have one. The current
+    // state is re-read right before each write (the purchase server may have advanced the ACT
+    // refs since the gate above) and its ACT refs are carried forward; the seed is used only when
+    // the item has no state feed. No lock spans the read and the write, so a grant landing in
+    // that window can still be overwritten — the purchase server's retry (§14.5) restores it.
     const stateFeedResults: Array<{ itemId: string; reference: string }> = [];
+    // Fields this publish changes per item: staged items take lifecycle + version from the item,
+    // lifecycle-only items keep the version already in their state.
+    const stateChanges = new Map<string, Pick<CatalogItemState, 'lifecycle' | 'version'>>();
     for (const [itemId, item] of this.staged) {
-      // Guaranteed present: the seed gate above throws for any staged item without a seed.
-      const actSeed = this.actSeeds.get(itemId)!;
+      stateChanges.set(itemId, { lifecycle: item.lifecycle, version: item.version });
+    }
+    for (const itemId of lifecycleUpdated) {
+      stateChanges.set(itemId, { lifecycle: this.lifecycleChanges.get(itemId)!.lifecycle });
+    }
+    for (const [itemId, changes] of stateChanges) {
+      const prior = await this.readCurrentState(itemId);
+      const actSeed = this.actSeeds.get(itemId);
+      if (
+        prior &&
+        actSeed &&
+        (actSeed.actHistoryRef !== prior.actHistoryRef || actSeed.granteeRef !== prior.granteeRef)
+      ) {
+        console.warn(
+          `[swarm-catalog] Ignoring ACT seed for ${itemId}: its state feed already exists, so ` +
+            'the current actHistoryRef/granteeRef are carried forward.',
+        );
+      }
+      let base: CatalogItemState;
+      if (prior) {
+        base = prior;
+      } else if (actSeed && this.staged.has(itemId)) {
+        base = { itemId, ...actSeed, lifecycle: changes.lifecycle, dateModified: now };
+      } else if (this.staged.has(itemId)) {
+        // The gate saw a state feed that is now gone; there are no refs to write.
+        throw new Error(
+          `State feed for "${itemId}" disappeared during publish and no ACT seed was given.`,
+        );
+      } else {
+        console.warn(
+          `[swarm-catalog] Item ${itemId} has no state feed; lifecycle updated in the catalog only`,
+        );
+        continue;
+      }
       const state: CatalogItemState = {
+        ...base,
         itemId,
-        actHistoryRef: actSeed.actHistoryRef,
-        granteeRef: actSeed.granteeRef,
-        lifecycle: item.lifecycle,
-        version: item.version,
+        ...changes,
         catalogRootAtUpdate: catalogRoot,
         dateModified: now,
       };
@@ -275,10 +369,8 @@ export class SwarmCatalogBuilder {
       stateFeedResults.push({ itemId, reference: stateRef });
     }
 
-    // The builder is single-use per publish. Clear staged work so a reused instance cannot
-    // re-seed stale ACT refs on a later publish() — re-publishing an item with its original
-    // (pre-purchase) ACT seed would clobber the history ref advanced by grants and revoke
-    // buyer access. catalogMeta is intentionally retained (collection-level, not per-publish).
+    // The builder is single-use per publish. Clear staged work so a reused instance starts
+    // clean. catalogMeta is intentionally retained (collection-level, not per-publish).
     this.staged.clear();
     this.removals.clear();
     this.lifecycleChanges.clear();
@@ -286,6 +378,17 @@ export class SwarmCatalogBuilder {
     this.sampleData.clear();
 
     return { catalogRoot, feedUpdateTxId, stateFeeds: stateFeedResults };
+  }
+
+  // Current CatalogItemState of an item, or null if its state feed was never written (404).
+  // Transient errors propagate — callers must not treat them as "no state".
+  private async readCurrentState(itemId: string): Promise<CatalogItemState | null> {
+    try {
+      return await readItemState(this.bee, this.catalogFeedOwner, itemId, this.stateFeedOwner);
+    } catch (err) {
+      if (err instanceof NoStateFeedError) return null;
+      throw err;
+    }
   }
 }
 
@@ -302,6 +405,19 @@ function forkMetadata(
 ): Record<string, string> | null {
   if (!contentType) return null;
   return { 'Content-Type': contentType, Filename: filename };
+}
+
+// Fork metadata for an item's item.jsonld leaf: the bzz Content-Type/Filename plus the §5.5
+// inline list-view fields. Spec §5.5 puts them on "the fork that points at /items/{itemId}/";
+// bee-js keeps metadata only on leaf forks, so they go on the item.jsonld leaf — the one fork
+// every item has — and are rewritten whenever item.jsonld is (publish, lifecycle change) and
+// dropped with it on removal.
+function itemForkMetadata(itemDoc: Record<string, unknown>): Record<string, string> {
+  return {
+    'Content-Type': JSONLD_CONTENT_TYPE,
+    Filename: 'item.jsonld',
+    ...inlineMetadataFromItemDoc(itemDoc),
+  };
 }
 
 function basename(path: string): string {
@@ -323,12 +439,35 @@ function upsertFork(
   manifest.addFork(path, reference, metadata);
 }
 
+// Remove every fork under /items/{itemId}/ (item.jsonld and sample leaves). Returns how many
+// leaves were removed. Paths come from collect(), so only existing forks are removed — bee-js
+// removeFork throws on a missing path.
+function removeItemForks(manifest: MantarayNode, itemId: string): number {
+  const prefix = `items/${itemId}/`;
+  const paths = manifest
+    .collect()
+    .map((node) => node.fullPathString)
+    .filter((path) => path.replace(/^\//, '').startsWith(prefix));
+  for (const path of paths) {
+    manifest.removeFork(path);
+  }
+  return paths.length;
+}
+
 // Count the /items/{itemId}/item.jsonld leaves in the catalog Mantaray — the catalog-wide
 // item total written to catalog.jsonld (swarm-cat:itemCount). Sample leaves
 // (/items/{itemId}/sample/...) and /catalog.jsonld are excluded by the path shape.
 const ITEM_JSONLD_PATH_RE = /^\/?items\/[^/]+\/item\.jsonld$/;
 function countCatalogItems(manifest: MantarayNode): number {
   return manifest.collect().filter((node) => ITEM_JSONLD_PATH_RE.test(node.fullPathString)).length;
+}
+
+// Tags are lowercase (§6.3, and the §5.5 inline list is lowercase). Mixed-case tags are
+// lowercased with a warning rather than rejected — the spec states lowercase without a MUST.
+function normalizeTags(input: CatalogItem): CatalogItem {
+  if (!input.tags || input.tags.every((t) => t === t.toLowerCase())) return input;
+  console.warn(`[swarm-catalog] Warning: tags lowercased for item ${input.id}`);
+  return { ...input, tags: input.tags.map((t) => t.toLowerCase()) };
 }
 
 // --- Validation (§12.3) ---
@@ -370,6 +509,14 @@ function validateItem(input: CatalogItem): void {
       `CatalogItem validation: license is not a valid IRI "${input.license}" (id: ${input.id})`,
     );
   }
+  // §6.3: tags MUST be unique. Checked after lowercasing, so "AI" and "ai" are duplicates.
+  const seenTags = new Set<string>();
+  for (const tag of input.tags ?? []) {
+    if (seenTags.has(tag)) {
+      throw new Error(`CatalogItem validation: duplicate tag "${tag}" (id: ${input.id})`);
+    }
+    seenTags.add(tag);
+  }
   for (const p of input.payment as PaymentRequirements[]) {
     if (p.facilitator && !isValidIri(p.facilitator)) {
       throw new Error(
@@ -386,6 +533,14 @@ function warnItem(input: CatalogItem): void {
   if (input.tags && input.tags.length > 20) {
     console.warn(
       `[swarm-catalog] Warning: tags exceed soft cap of 20 for item ${input.id} (${input.tags.length} tags)`,
+    );
+  }
+  // The §5.5 inline tag list is comma-separated, so a tag containing a comma reads back split.
+  const commaTag = input.tags?.find((t) => t.includes(','));
+  if (commaTag) {
+    console.warn(
+      `[swarm-catalog] Warning: tag "${commaTag}" contains a comma and will be split in the inline ` +
+        `fork metadata for item ${input.id}`,
     );
   }
   if (!input.sample && input.payment.length > 0) {

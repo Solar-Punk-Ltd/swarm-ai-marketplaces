@@ -118,7 +118,6 @@ describe('issueEnvelopes', () => {
       expect.objectContaining({ agentId: 42n, clientAddress: buyer.address }),
     );
     expect(d.findAnchoredPurchase).toHaveBeenCalledWith({
-      agentId: 42n,
       clientAddress: buyer.address,
       txHash: b.proofOfPayment.txHash,
       fromBlock: SETTLEMENT_BLOCK,

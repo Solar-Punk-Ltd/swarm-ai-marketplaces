@@ -133,8 +133,9 @@ export class ReputationModule {
   }
 
   /**
-   * Every feedback entry from `clientAddresses`. Empty `tag1`/`tag2` mean "no filter" in the
-   * reference registry. Pass `blockTag` (archive RPC) to read state at a checkpoint; split large
+   * Every feedback entry from `clientAddresses`. Empty `tag1`/`tag2` mean "no filter" (each tag
+   * filters independently), confirmed for `readAllFeedback` and `getSummary` against the deployed
+   * Base Sepolia registry on 2026-12-30. Pass `blockTag` (archive RPC) to read state at a checkpoint; split large
    * client sets across calls to stay within RPC gas/response limits.
    */
   async readAllFeedback(

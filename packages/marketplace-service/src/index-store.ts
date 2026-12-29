@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import Database from 'better-sqlite3';
+import { keccak256 } from 'ethers';
 import type {
   FeedbackRevokedEvent,
   NewFeedbackEvent,
@@ -33,7 +34,7 @@ export interface IndexedReview {
   itemId: string | null;
   blockTime: number | null;
   comment: string | null; // from the verified review file; null until its content resolved
-  reviewFile: string | null; // the review file as fetched (keccak256 = feedbackHash); likewise
+  reviewFile: Buffer | null; // the review file's exact bytes as fetched (keccak256 = feedbackHash); likewise
 }
 
 interface Row {
@@ -55,7 +56,7 @@ interface Row {
   item_id: string | null;
   block_time: number | null;
   comment: string | null;
-  review_file: string | null;
+  review_file: Buffer | null;
 }
 
 /**
@@ -93,10 +94,11 @@ export class IndexStore {
         item_id        TEXT,
         block_time     INTEGER,
         comment        TEXT,
-        review_file    TEXT,
+        review_file    BLOB,
         PRIMARY KEY (agent_id, client_address, feedback_index)
       );
       CREATE INDEX IF NOT EXISTS reviews_status ON reviews(status);
+      CREATE INDEX IF NOT EXISTS reviews_purchase ON reviews(purchase_tx);
       CREATE TABLE IF NOT EXISTS responses (
         agent_id       TEXT NOT NULL,
         client_address TEXT NOT NULL,
@@ -131,6 +133,32 @@ export class IndexStore {
     // An unreleased build kept only the Proof-of-Purchase; the review file replaced it.
     if (columns.some((c) => c.name === 'proof_of_payment')) {
       this.db.exec('ALTER TABLE reviews DROP COLUMN proof_of_payment');
+    }
+    // Earlier builds kept the review file as decoded text, which drops a BOM and replaces invalid
+    // UTF-8. Keep a row's file as bytes when they still hash to feedbackHash; otherwise forget it
+    // and re-verify the review, which fetches the exact bytes again.
+    const textFiles = this.db
+      .prepare(
+        `SELECT agent_id, client_address, feedback_index, feedback_hash, review_file FROM reviews
+         WHERE typeof(review_file) = 'text'`,
+      )
+      .all() as (Pick<Row, 'agent_id' | 'client_address' | 'feedback_index' | 'feedback_hash'> & {
+      review_file: string;
+    })[];
+    if (textFiles.length > 0) {
+      const where = 'WHERE agent_id = ? AND client_address = ? AND feedback_index = ?';
+      const keep = this.db.prepare(`UPDATE reviews SET review_file = ? ${where}`);
+      const refetch = this.db.prepare(
+        `UPDATE reviews SET review_file = NULL, status = 'pending', attempts = 0 ${where}`,
+      );
+      this.db.transaction(() => {
+        for (const row of textFiles) {
+          const bytes = Buffer.from(row.review_file, 'utf8');
+          const key = [row.agent_id, row.client_address, row.feedback_index];
+          if (keccak256(bytes) === row.feedback_hash.toLowerCase()) keep.run(bytes, ...key);
+          else refetch.run(...key);
+        }
+      })();
     }
   }
 
@@ -241,14 +269,14 @@ export class IndexStore {
           itemId: string;
           blockTime: number;
           comment: string | null;
-          reviewFile: string;
+          reviewFile: Uint8Array;
         }
       | {
           status: 'invalid';
           reason: string;
           // Once the content resolved (a PoP failure), what it said.
           comment?: string | null;
-          reviewFile?: string;
+          reviewFile?: Uint8Array;
         }
       | { status: 'pending'; reason: string }, // transient: retry later
   ): void {
@@ -257,7 +285,9 @@ export class IndexStore {
     const blockTime = verdict.status === 'valid' ? verdict.blockTime : null;
     const reason = verdict.status === 'valid' ? null : verdict.reason;
     const comment = verdict.status === 'pending' ? null : (verdict.comment ?? null);
-    const reviewFile = verdict.status === 'pending' ? null : (verdict.reviewFile ?? null);
+    const file = verdict.status === 'pending' ? undefined : verdict.reviewFile;
+    // A BLOB, never text: the bytes must stay exactly as fetched.
+    const reviewFile = file ? Buffer.from(file.buffer, file.byteOffset, file.byteLength) : null;
     this.db
       .prepare(
         `UPDATE reviews SET status = ?, reason = ?, purchase_tx = ?, item_id = ?,
@@ -285,6 +315,32 @@ export class IndexStore {
       .prepare('SELECT * FROM reviews WHERE agent_id = ? ORDER BY block_number, log_index')
       .all(agentId) as Row[];
     return rows.map(toReview);
+  }
+
+  /**
+   * The review that claims a purchase (PoP rule 4): the earliest live, verified review citing it,
+   * across every seller — agents sharing a splitter still get one review per purchase. Verified
+   * means verifyPoP pinned the reviewer to the payer.
+   */
+  purchaseClaim(
+    purchaseTx: string,
+  ): { agentId: string; clientAddress: string; feedbackIndex: string } | null {
+    const row = this.db
+      .prepare(
+        `SELECT agent_id, client_address, feedback_index FROM reviews
+         WHERE purchase_tx = ? AND status = 'valid' AND revoked = 0
+         ORDER BY block_number, log_index LIMIT 1`,
+      )
+      .get(purchaseTx.toLowerCase()) as
+      | Pick<Row, 'agent_id' | 'client_address' | 'feedback_index'>
+      | undefined;
+    return row
+      ? {
+          agentId: row.agent_id,
+          clientAddress: row.client_address,
+          feedbackIndex: row.feedback_index,
+        }
+      : null;
   }
 
   responseCount(agentId: string): number {

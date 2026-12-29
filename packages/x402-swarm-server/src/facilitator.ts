@@ -120,6 +120,7 @@ export interface MatchedPayment {
   asset: string; // CAIP-19
   amount: string;
   payTo: string;
+  facilitator?: string; // the catalog entry's recommended facilitator URL, if any
 }
 
 // Thin HTTP client for the x402 Facilitator's /verify and /settle endpoints.
@@ -201,5 +202,20 @@ export class FacilitatorClient {
       paymentPayload: this.toPaymentPayload(envelope, matched.network),
       paymentRequirements: await this.toRequirements(matched, resource),
     });
+  }
+}
+
+// One FacilitatorClient per facilitator URL, created on first use. A catalog entry may name its
+// own facilitator; the server verifies and settles with the one it advertised for that entry.
+export class FacilitatorPool {
+  private readonly clients = new Map<string, FacilitatorClient>();
+
+  get(url: string): FacilitatorClient {
+    let client = this.clients.get(url);
+    if (!client) {
+      client = new FacilitatorClient(url);
+      this.clients.set(url, client);
+    }
+    return client;
   }
 }

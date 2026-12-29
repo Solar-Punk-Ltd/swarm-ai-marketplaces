@@ -19,6 +19,8 @@ import { getAgent } from './tools/get_agent';
 import type { GetAgentArgs } from './tools/get_agent/models';
 import { deleteCatalogItem } from './tools/delete_catalog_item';
 import type { DeleteCatalogItemArgs } from './tools/delete_catalog_item/models';
+import { setItemLifecycle } from './tools/set_item_lifecycle';
+import type { SetItemLifecycleArgs } from './tools/set_item_lifecycle/models';
 import { deleteCatalog } from './tools/delete_catalog';
 import type { DeleteCatalogArgs } from './tools/delete_catalog/models';
 import { purchaseCatalogItem } from './tools/purchase_catalog_item';
@@ -40,6 +42,7 @@ import {
   registerAgentSchema,
   deleteCatalogItemSchema,
   deleteCatalogSchema,
+  setItemLifecycleSchema,
   getSplitContractSchema,
   linkSplitContractSchema,
   findAgentsByMetadataSchema,
@@ -94,6 +97,11 @@ export class SwarmMarketMCPServer {
           case 'delete_catalog_item': {
             const validArgs = deleteCatalogItemSchema.parse(args);
             return deleteCatalogItem(validArgs as DeleteCatalogItemArgs, this.bee);
+          }
+
+          case 'set_item_lifecycle': {
+            const validArgs = setItemLifecycleSchema.parse(args);
+            return setItemLifecycle(validArgs as SetItemLifecycleArgs, this.bee);
           }
 
           case 'delete_catalog': {

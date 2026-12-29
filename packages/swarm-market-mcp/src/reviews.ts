@@ -8,10 +8,11 @@ import {
   createPoPChainReader,
   type ERC8004Client,
   type PoPChainReader,
+  type ProofOfPayment,
   type ReviewMarketplaceConfig,
   type WireEnvelope,
 } from '@solarpunk/erc8004-adapter';
-import { JsonRpcProvider, Wallet, getAddress } from 'ethers';
+import { JsonRpcProvider, Wallet, getAddress, isAddress } from 'ethers';
 import config from './config';
 import { MARKETPLACE_TIMEOUT_MS } from './constants';
 import { getBuyerStore, type BuyerStore } from './buyer-store';
@@ -160,6 +161,8 @@ export function toFixedPointScore(score: number, scale: MarketplaceTerms['score'
 export interface ReadChain {
   provider: JsonRpcProvider;
   erc8004: ERC8004Client;
+  // Read-only client on ARCHIVE_RPC_URL (else RPC_URL), for state at a past block (census).
+  archive: ERC8004Client;
   reader: PoPChainReader;
 }
 
@@ -178,21 +181,25 @@ export function readChain(
     ? new JsonRpcProvider(config.review.archiveRpcUrl, chainId, { staticNetwork: true })
     : undefined;
   const wallet = signer?.(provider);
+  const contracts = {
+    identityRegistry: terms.review.identityRegistry,
+    reputationRegistry: terms.review.reputationRegistry,
+  };
   const erc8004 = createERC8004Client({
     provider,
     signer: wallet,
     chain: config.chain.chain,
-    contracts: {
-      identityRegistry: terms.review.identityRegistry,
-      reputationRegistry: terms.review.reputationRegistry,
-    },
+    contracts,
   });
+  const archive = archiveProvider
+    ? createERC8004Client({ provider: archiveProvider, chain: config.chain.chain, contracts })
+    : erc8004;
   const reader = createPoPChainReader({
     provider,
     archiveProvider,
     identityRegistry: terms.review.identityRegistry,
   });
-  return { provider, erc8004, reader, wallet };
+  return { provider, erc8004, archive, reader, wallet };
 }
 
 /** Chain access signing as the buyer (BUYER_WALLET_PK). */
@@ -233,6 +240,95 @@ export async function loadTerms(api: MarketplaceApi): Promise<MarketplaceTerms> 
       `Could not load the marketplace's review config: ${getErrorMessage(err)}`,
     );
   }
+}
+
+/** ERC-8004's suggested 0–100 scale: the scale reported when the marketplace's is unknown. */
+export const DEFAULT_SCORE_SCALE: MarketplaceTerms['score'] = { min: 0, max: 100, decimals: 0 };
+
+/** What the chain-only fallback cannot check the way the marketplace would. */
+export const CHAIN_ONLY_LIMITATIONS = [
+  'marketplace config unavailable: registries from the ERC8004_CHAIN defaults, splitter factory from SPLITTER_FACTORY_ADDRESS',
+  'value floor not checked (PoP rule 3 floor unknown)',
+  'accepted tokens not checked: any token the signed PurchaseIntent names counts',
+  "splitter terms: any genuine factory clone's own (treasury, taxBps) is accepted, as the marketplace accepts every clone's creation terms",
+  "scale is the ERC-8004 default (0-100), not necessarily the marketplace's",
+];
+
+/**
+ * Terms for get_seller_reputation when the marketplace service is unreachable (CLAUDE.md: "If
+ * unreachable, compute directly from chain"). Registries come from the adapter's chain defaults
+ * (or ERC8004_CHAIN), the factory from SPLITTER_FACTORY_ADDRESS — without one, PoP rule 2 cannot be
+ * checked at all, so this fails with `indexer_unavailable`. Accepted splitter terms and tokens are
+ * filled per review by `chainOnlyPoPConfig`; there is no value floor.
+ */
+export function chainOnlyTerms(reason: string): MarketplaceTerms {
+  const unavailable = (why: string) =>
+    new ReviewToolError(
+      'indexer_unavailable',
+      `Marketplace service unavailable (${reason}) and the chain fallback cannot run: ${why}`,
+    );
+  const factory = config.splitter.factoryAddress;
+  if (!factory || !isAddress(factory)) {
+    throw unavailable('SPLITTER_FACTORY_ADDRESS is not set (needed to check Proof-of-Purchase).');
+  }
+  let client: ERC8004Client;
+  try {
+    // Addresses only: building the client makes no RPC call.
+    client = createERC8004Client({
+      provider: new JsonRpcProvider(config.chain.rpcUrl),
+      chain: config.chain.chain,
+    });
+  } catch (err) {
+    throw unavailable(getErrorMessage(err));
+  }
+  return {
+    review: {
+      chainId: client.reputation.networkChainId,
+      identityRegistry: getAddress(client.identity.contractAddress),
+      reputationRegistry: getAddress(client.reputation.contractAddress),
+      splitterFactory: getAddress(factory),
+      splitterTerms: [],
+      acceptedAssets: [],
+      valueFloor: [],
+    },
+    score: DEFAULT_SCORE_SCALE,
+    maxChunksPerRequest: 0,
+    maxEnvelopesPerPurchase: 0,
+    requestMaxAgeSeconds: 0,
+  };
+}
+
+/**
+ * Per-review PoP config for the chain-only fallback. The marketplace accepts the terms of every
+ * clone its factory created (frozen at creation), so a clone's own terms are accepted here —
+ * `checkAgentSplitter` still requires it to be the factory's genuine clone for this agent. The
+ * accepted token is the one the buyer's signed intent names (the marketplace's list is unknown).
+ */
+export async function chainOnlyPoPConfig(
+  base: ReviewMarketplaceConfig,
+  pop: ProofOfPayment,
+  reader: Pick<PoPChainReader, 'getSplitterInfo'>,
+): Promise<ReviewMarketplaceConfig> {
+  const info = isAddress(pop.toAddress) ? await reader.getSplitterInfo(pop.toAddress) : null;
+  const asset = caip19Address(pop.purchaseIntent?.message?.payment?.asset);
+  return {
+    ...base,
+    splitterTerms: info ? [{ treasury: getAddress(info.treasury), taxBps: info.taxBps }] : [],
+    acceptedAssets: asset ? [asset] : [],
+    valueFloor: [],
+  };
+}
+
+/** "eip155:84532/erc20:0xabc…" (or a bare address) → checksummed address, else null. */
+function caip19Address(asset: string | undefined): string | null {
+  if (!asset) return null;
+  const address = asset.slice(asset.lastIndexOf(':') + 1);
+  return isAddress(address) ? getAddress(address) : null;
+}
+
+/** ethers marks a reverted call (e.g. ownerOf on a nonexistent token) with CALL_EXCEPTION. */
+export function isCallException(err: unknown): boolean {
+  return (err as { code?: string })?.code === 'CALL_EXCEPTION';
 }
 
 /** ethers marks a funding failure with code INSUFFICIENT_FUNDS. */

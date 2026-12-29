@@ -313,10 +313,10 @@ function AgentCardView({ agent }: { agent: Agent }) {
   const x402Endpoint = card?.services.find((s) => s.name === 'x402')?.endpoint ?? '';
   // The swarm-ai-catalog service carries the catalog feed owner address directly in `endpoint`.
   const catalogOwner = card?.services.find((s) => s.name === 'swarm-ai-catalog')?.endpoint ?? '';
-  const browseUrl =
-    x402Endpoint && catalogOwner
-      ? `${CATALOGUE_FEED_BROWSER_URL}?owner=${catalogOwner}&x402=${encodeURIComponent(x402Endpoint)}`
-      : null;
+  // Browsing is free, so only the owner is required; x402 just pre-fills the purchase endpoint.
+  const browseUrl = catalogOwner
+    ? `${CATALOGUE_FEED_BROWSER_URL}?owner=${catalogOwner}${x402Endpoint ? `&x402=${encodeURIComponent(x402Endpoint)}` : ''}`
+    : null;
 
   return (
     <li

@@ -63,10 +63,13 @@ sequenceDiagram
     BA->>SW: Download content via ACT
 
     Note over OP,CH: 5. Payout (any time, permissionless)
-    Note over SA,CH: Either party may call. Every call pays BOTH shares: (1 − t) → seller, t → treasury
-    SA->>CH: splitter.distribute(token) (e.g. right after a sale)
-    OP->>CH: Operator via marketplace-ui: factory.distributeAll(token, offset, limit)<br/>(paged sweep, repeated per page)
-    CH-->>SA: (1 − t) seller share
+    Note over OP,CH: Anyone may call (no MCP tool does): the operator via marketplace-ui,<br/>or the seller / a keeper via the contracts SDK. Every call pays BOTH shares: (1 − t) → seller, t → treasury
+    alt One seller (marketplace-ui Distribute on a seller row)
+        OP->>CH: splitter.distributeMany([ERC-20 tokens])
+    else All sellers (marketplace-ui Distribute All, one tx per ERC-20)
+        OP->>CH: factory.distributeFor(fundedSplitters, token) (clones polled with a balance)<br/>· or distributeAll(token, 0, MAX) when the poll is stale or empty
+    end
+    CH-->>SA: (1 − t) seller share (to the seller address)
     CH-->>OP: t tax → treasury
 
     Note over OP,CH: 6. Review — submit_review (MCP, buyer) + envelope endpoint (marketplace-service)

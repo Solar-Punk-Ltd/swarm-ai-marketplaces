@@ -1,16 +1,17 @@
-import { BatchId } from '@ethersphere/bee-js';
+import { BatchId, Duration } from '@ethersphere/bee-js';
 import { BatchManager, type BatchBee } from '../src/batches.js';
 import { Store } from '../src/db.js';
 
 const BATCH = 'ba'.repeat(32);
 const OPTIONS = { sizeMb: 1, ttlDays: 30, retryAfterSeconds: 60 };
+const LIVE = { usable: true, duration: Duration.fromDays(30) };
 
 type FakeBee = BatchBee & { buyStorage: jest.Mock; getPostageBatch: jest.Mock };
 
 function fakeBee(overrides: { buyStorage?: jest.Mock; getPostageBatch?: jest.Mock } = {}): FakeBee {
   return {
     buyStorage: jest.fn(async () => new BatchId(BATCH)),
-    getPostageBatch: jest.fn(async () => ({ usable: false })),
+    getPostageBatch: jest.fn(async () => ({ usable: false, duration: Duration.fromDays(30) })),
     ...overrides,
   };
 }
@@ -53,17 +54,58 @@ describe('BatchManager', () => {
     expect(bee.buyStorage).toHaveBeenCalledTimes(2);
   });
 
-  it('returns the batch once Bee reports it usable, then without asking again', async () => {
+  it('returns the batch once Bee reports it usable', async () => {
     const bee = fakeBee();
     const manager = new BatchManager(bee, new Store(':memory:'), OPTIONS);
     await manager.usableBatch(42n);
     await manager.idle();
 
     expect(await manager.usableBatch(42n)).toEqual({ retryAfter: 60 }); // not usable yet
-    bee.getPostageBatch.mockResolvedValue({ usable: true });
+    bee.getPostageBatch.mockResolvedValue(LIVE);
     expect(await manager.usableBatch(42n)).toEqual({ batchId: BATCH });
     expect(await manager.usableBatch(42n)).toEqual({ batchId: BATCH });
-    expect(bee.getPostageBatch).toHaveBeenCalledTimes(2);
+    expect(bee.buyStorage).toHaveBeenCalledTimes(1);
+  });
+
+  it('replaces a usable batch once it has expired, whatever the top-up policy', async () => {
+    const store = new Store(':memory:');
+    store.setBatch('42', 'usable', BATCH);
+    const bee = fakeBee({
+      getPostageBatch: jest.fn(async () => ({ usable: true, duration: Duration.fromSeconds(0) })),
+    });
+    const manager = new BatchManager(bee, store, OPTIONS);
+
+    expect(await manager.usableBatch(42n)).toEqual({ retryAfter: 60 });
+    await manager.idle();
+    expect(bee.buyStorage).toHaveBeenCalledTimes(1);
+    expect(store.getBatch('42')).toMatchObject({ status: 'pending' });
+  });
+
+  it('replaces a usable batch Bee no longer knows (404)', async () => {
+    const store = new Store(':memory:');
+    store.setBatch('42', 'usable', BATCH);
+    const bee = fakeBee({
+      getPostageBatch: jest
+        .fn()
+        .mockRejectedValue(Object.assign(new Error('gone'), { status: 404 })),
+    });
+    const manager = new BatchManager(bee, store, OPTIONS);
+
+    expect(await manager.usableBatch(42n)).toEqual({ retryAfter: 60 });
+    await manager.idle();
+    expect(bee.buyStorage).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a usable batch on a transient Bee error', async () => {
+    const store = new Store(':memory:');
+    store.setBatch('42', 'usable', BATCH);
+    const bee = fakeBee({
+      getPostageBatch: jest.fn().mockRejectedValue(new Error('socket hang up')),
+    });
+    const manager = new BatchManager(bee, store, OPTIONS);
+
+    expect(await manager.usableBatch(42n)).toEqual({ batchId: BATCH });
+    expect(bee.buyStorage).not.toHaveBeenCalled();
   });
 
   it('treats a batch Bee does not know yet as not usable', async () => {
@@ -74,7 +116,7 @@ describe('BatchManager', () => {
 
     bee.getPostageBatch.mockRejectedValueOnce(new Error('Request failed with status code 400'));
     expect(await manager.usableBatch(42n)).toEqual({ retryAfter: 60 });
-    bee.getPostageBatch.mockResolvedValue({ usable: true });
+    bee.getPostageBatch.mockResolvedValue(LIVE);
     expect(await manager.usableBatch(42n)).toEqual({ batchId: BATCH });
   });
 

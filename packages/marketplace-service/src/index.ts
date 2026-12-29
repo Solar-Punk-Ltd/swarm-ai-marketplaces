@@ -137,9 +137,11 @@ async function main(): Promise<void> {
         reviewConfig.splitterTerms = terms;
       },
       log: (message) => console.log(`[watcher] ${message}`),
+      warn: (message) => console.warn(`[watcher] ${message}`),
     },
     {
       startBlock: config.splitterFactoryDeployBlock,
+      desiredTerms: config.desiredTerms,
       confirmations: config.indexer.confirmations,
       maxBlocksPerTick: config.indexer.maxBlocksPerTick,
       provisioning: config.reviewBatch.provisioning,
@@ -153,33 +155,8 @@ async function main(): Promise<void> {
     );
   }
   // PoP must know every clone's terms before the first request: finish the scan first.
+  // Each tick also warns while the factory terms differ from the marketplace config.
   await watcher.catchUp();
-  const { treasury, taxBps } = config.desiredTerms;
-  const live = watcher.factoryTerms!;
-  if (
-    (treasury !== undefined && getAddress(treasury) !== live.treasury) ||
-    (taxBps !== undefined && taxBps !== live.taxBps)
-  ) {
-    console.warn(
-      `The factory has ${live.treasury}@${live.taxBps}bps but the marketplace config asks for ` +
-        `${treasury ?? live.treasury}@${taxBps ?? live.taxBps}bps. Run the contracts SyncTerms ` +
-        'script with the factory owner key to apply it (it affects new clones only).',
-    );
-  }
-  const desiredFee = config.desiredTerms.onboardingFee;
-  const liveFee = watcher.onboardingFee;
-  const feeText = (fee: { asset: string; amount: bigint } | null | undefined) =>
-    fee ? `${fee.amount} of ${fee.asset}` : 'no fee';
-  if (
-    (desiredFee?.amount ?? 0n) !== (liveFee?.amount ?? 0n) ||
-    (desiredFee && liveFee && getAddress(desiredFee.asset) !== liveFee.asset)
-  ) {
-    console.warn(
-      `The factory charges ${feeText(liveFee)} for onboarding but the marketplace config asks for ` +
-        `${feeText(desiredFee)}. Run the contracts SyncTerms script with the factory owner key to ` +
-        'apply it (it affects new clones only).',
-    );
-  }
   watcher.start();
 
   const app = express();

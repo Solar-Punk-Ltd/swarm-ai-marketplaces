@@ -11,13 +11,13 @@
  *   404ing — this is Swarm's equivalent of nginx's `try_files`. `/claim-wallet` is the one
  *   that must not break: it is reached by a phone scanning a QR code, in front of an audience,
  *   with no client-side code running to recover.
- * - **Only the subdomain URL can be shared.** Under `<gateway>/bzz/<ref>/` the app is served
- *   from a sub-path while the built `index.html` references `/assets/…` absolutely, so the
- *   bundle 404s before the router even loads. `<cid>.bzz.link` serves it at the root, which is
- *   what `base: '/'` in `vite.config.ts` assumes. That form takes the CID rather than the hex
- *   reference because a DNS label caps at 63 characters and a hex reference is 64.
+ * - **Both URL forms work.** The build uses relative asset URLs (`base: './'` in
+ *   `vite.config.ts`, resolved against the `<base href>` that `index.html` sets at load), so
+ *   the app runs under `<gateway>/bzz/<ref>/` as well as at the root of `<cid>.bzz.link`. The
+ *   subdomain form takes the CID rather than the hex reference because a DNS label caps at 63
+ *   characters and a hex reference is 64.
  *
- *   It is still not public on its own: bzz.link **allowlists raw hashes** and shows an approval
+ *   The subdomain URL is still not public on its own: bzz.link **allowlists raw hashes** and shows an approval
  *   form until a given one is cleared, per hash, so every redeploy needs another approval. A
  *   hash reached through an ENS name is never gated. Verify deploys against your own node,
  *   which has no allowlist — that is why its URL is printed first.

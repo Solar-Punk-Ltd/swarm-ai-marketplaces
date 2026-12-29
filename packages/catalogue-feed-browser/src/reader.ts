@@ -1,6 +1,8 @@
 import { Bee, MantarayNode } from '@ethersphere/bee-js';
 import {
   readCatalogFeedRoot,
+  parseInlineMetadata,
+  contentTypeFromJsonLdType,
   CATALOG_MANIFEST_PATH,
   itemManifestPath,
   itemSamplePath,
@@ -18,19 +20,28 @@ export interface CatalogMetaResult extends CatalogMeta {
   dateModified?: string;
 }
 
-// Lightweight list-view type (§13). Populated from item.jsonld — inline Mantaray fork
-// metadata (§5.5) is empty in the prototype publisher, so we always fall back to the leaf,
-// which is also the authoritative source when the two disagree.
+// Price as shown in a list tile. Inline metadata (§5.5) carries only amount + asset; the
+// remaining PaymentRequirements fields are present when the summary came from item.jsonld.
+export type PriceSummary = Pick<PaymentRequirements, 'amount' | 'asset'> &
+  Partial<PaymentRequirements>;
+
+// Lightweight list-view type (§13.1). Built from the inline Mantaray fork metadata (§5.5) when
+// the item's fork carries a complete set, otherwise from item.jsonld. Inline metadata is an
+// advisory cache: the detail view (getItem) always reads item.jsonld, which is authoritative
+// whenever the two disagree.
 export interface CatalogItemSummary {
   itemId: string;
   name: string;
-  description: string;
+  description?: string; // only in item.jsonld, so absent for inline summaries
   contentType: string; // image | video | audio | text | document | dataset | bytes
   encodingFormat?: string;
   lifecycle: Lifecycle;
   tags: string[];
-  payment: PaymentRequirements[];
+  payment: PriceSummary[];
+  version?: string;
+  dateAdded?: string;
   hasSample: boolean;
+  source: 'inline' | 'item.jsonld';
 }
 
 // Sample blob + its declared MIME type, for the open-access sample proxy (§13.3).
@@ -41,6 +52,8 @@ export interface SampleBlob {
 
 // /items/{itemId}/item.jsonld — capture group 1 is the itemId.
 const ITEM_JSONLD_PATH_RE = /^\/?items\/([^/]+)\/item\.jsonld$/;
+// /items/{itemId}/{rest} — group 1 is the itemId, group 2 the path below the item directory.
+const ITEM_LEAF_PATH_RE = /^\/?items\/([^/]+)\/(.+)$/;
 
 // Resolve catalog feed → Mantaray root → fully-loaded manifest. Topic is the fixed
 // CATALOG_FEED_TOPIC constant; only the owner varies. Throws if the feed was never published.
@@ -60,30 +73,49 @@ async function downloadJson(bee: Bee, target: Uint8Array): Promise<Record<string
   return JSON.parse(raw.toUtf8()) as Record<string, unknown>;
 }
 
-// Reverse the §7.4 co-typing: map the JSON-LD @type array back to a ContentSpec.type label.
-function contentTypeFromAtType(atType: unknown): string {
-  const arr = Array.isArray(atType) ? atType.map(String) : [String(atType)];
-  if (arr.includes('sc:ImageObject')) return 'image';
-  if (arr.includes('sc:VideoObject')) return 'video';
-  if (arr.includes('sc:AudioObject')) return 'audio';
-  if (arr.includes('sc:TextDigitalDocument')) return 'text';
-  if (arr.includes('cr:Dataset') || arr.includes('sc:Dataset')) return 'dataset';
-  if (arr.includes('sc:CreativeWork')) return 'document';
-  if (arr.includes('sc:MediaObject')) return 'bytes';
-  return 'unknown';
-}
-
 function summarize(itemId: string, doc: Record<string, unknown>): CatalogItemSummary {
+  const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
   return {
     itemId,
-    name: typeof doc.name === 'string' ? doc.name : itemId,
-    description: typeof doc.description === 'string' ? doc.description : '',
-    contentType: contentTypeFromAtType(doc['@type']),
-    encodingFormat: typeof doc.encodingFormat === 'string' ? doc.encodingFormat : undefined,
-    lifecycle: (typeof doc.lifecycle === 'string' ? doc.lifecycle : 'active') as Lifecycle,
+    name: str(doc.name) ?? itemId,
+    description: str(doc.description) ?? '',
+    contentType: contentTypeFromJsonLdType(doc['@type']) ?? 'unknown',
+    encodingFormat: str(doc.encodingFormat),
+    lifecycle: (str(doc.lifecycle) ?? 'active') as Lifecycle,
     tags: Array.isArray(doc.tags) ? doc.tags.map(String) : [],
     payment: Array.isArray(doc.payment) ? (doc.payment as PaymentRequirements[]) : [],
+    version: str(doc.version),
+    dateAdded: str(doc.dateAdded),
     hasSample: typeof doc.sample === 'object' && doc.sample !== null,
+    source: 'item.jsonld',
+  };
+}
+
+// List-view summary from the item fork's inline metadata (§5.5), or null when the fork carries
+// no complete set. hasSample comes from the manifest: whether the item has any leaf besides
+// item.jsonld (samples are the only other leaves under /items/{itemId}/).
+function summarizeInline(
+  itemId: string,
+  node: MantarayNode,
+  hasSample: boolean,
+): CatalogItemSummary | null {
+  const inline = parseInlineMetadata(node.metadata);
+  if (!inline) return null;
+  return {
+    itemId,
+    name: inline.name,
+    contentType: inline.contentType,
+    encodingFormat: inline.encodingFormat,
+    lifecycle: inline.lifecycle,
+    tags: inline.tags,
+    payment:
+      inline.priceMinor && inline.priceAsset
+        ? [{ amount: inline.priceMinor, asset: inline.priceAsset }]
+        : [],
+    version: inline.version,
+    dateAdded: inline.dateAdded,
+    hasSample,
+    source: 'inline',
   };
 }
 
@@ -115,16 +147,26 @@ export async function readCatalogMeta(
   };
 }
 
-// Enumerate every /items/{itemId}/item.jsonld leaf and summarize it for the list view (§13.2).
+// Enumerate every /items/{itemId}/item.jsonld leaf and summarize it for the list view (§13.1):
+// from the fork's inline metadata (§5.5) when complete, otherwise by fetching item.jsonld.
 // No lifecycle filtering — the UI is responsible for marking/hiding retired items (§13).
 export async function listItems(catalogFeedOwner: string, bee: Bee): Promise<CatalogItemSummary[]> {
   const manifest = await loadCatalogManifest(bee, catalogFeedOwner);
-  const leaves = manifest.collect().filter((n) => ITEM_JSONLD_PATH_RE.test(n.fullPathString));
+  const nodes = manifest.collect();
+  const leaves = nodes.filter((n) => ITEM_JSONLD_PATH_RE.test(n.fullPathString));
+  // Items with at least one leaf besides item.jsonld, i.e. a sample.
+  const withSample = new Set<string>();
+  for (const n of nodes) {
+    const m = ITEM_LEAF_PATH_RE.exec(n.fullPathString);
+    if (m && m[2] !== 'item.jsonld') withSample.add(m[1]);
+  }
 
   const summaries = await Promise.all(
     leaves.map(async (node) => {
       if (!hasTarget(node)) return null;
       const itemId = ITEM_JSONLD_PATH_RE.exec(node.fullPathString)![1];
+      const inline = summarizeInline(itemId, node, withSample.has(itemId));
+      if (inline) return inline;
       const doc = await downloadJson(bee, node.targetAddress);
       return summarize(itemId, doc);
     }),

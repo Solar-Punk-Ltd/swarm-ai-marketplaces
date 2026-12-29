@@ -9,11 +9,17 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { Wallet } from 'ethers';
+import { Wallet, keccak256 } from 'ethers';
+import type { Request, Response } from 'express';
 import { IndexStore } from '../src/index-store.js';
 import { ReviewIndexer, type IndexerDeps, type IndexerOptions } from '../src/indexer.js';
 import { ServiceError } from '../src/errors.js';
-import { reviewFile, sellerReputation, sellerReviews } from '../src/reputation.js';
+import {
+  reviewFile,
+  reviewFileHandler,
+  sellerReputation,
+  sellerReviews,
+} from '../src/reputation.js';
 
 const SCALE = { min: 0, max: 100, decimals: 0 };
 const alice = Wallet.createRandom().address;
@@ -240,6 +246,37 @@ describe('sellerReputation', () => {
     expect(sellerReputation(store, '7', SCALE).count).toBe(1);
   });
 
+  it('counts a purchase once across agents sharing a splitter', async () => {
+    const { store, indexer } = setup({
+      head: 400,
+      feedback: [
+        feedback(1n, alice, 1n, 90n, 150, 'a'), // purchase P under agent 1 — wins
+        feedback(2n, alice, 1n, 10n, 160, 'b'), // purchase P again under agent 2 — ignored
+        feedback(2n, bob, 1n, 70n, 170, 'c'), // purchase Q under agent 2 — revoked below
+        feedback(1n, bob, 1n, 30n, 180, 'd'), // purchase Q under agent 1 — wins after revocation
+      ],
+      revocations: [revocation(2n, bob, 1n, 175)],
+      reviews: {
+        a: okReview('0xP'),
+        b: okReview('0xp'),
+        c: okReview('0xQ'),
+        d: okReview('0xQ'),
+      },
+    });
+    await indexer.tick();
+
+    expect(sellerReputation(store, '1', SCALE)).toMatchObject({ popValidCount: 2, score: 60 });
+    expect(sellerReputation(store, '2', SCALE)).toMatchObject({
+      count: 1,
+      popValidCount: 0,
+      score: null,
+    });
+    expect(sellerReviews(store, '2', SCALE).reviews[0]).toMatchObject({
+      status: 'not_counted',
+      reason: 'purchase_already_reviewed',
+    });
+  });
+
   it('reports pending reviews separately', async () => {
     const { store, deps, indexer } = setup({
       head: 300,
@@ -300,11 +337,11 @@ describe('sellerReviews', () => {
     expect(sellerReputation(store, '42', SCALE).popValidCount).toBe(1);
 
     // The file exactly as fetched; addresses match case-insensitively.
-    expect(reviewFile(store, '42', alice.toUpperCase().replace('0X', '0x'), '1')).toBe(
-      fileOf('0xA', 'first'),
+    expect(reviewFile(store, '42', alice.toUpperCase().replace('0X', '0x'), '1')).toEqual(
+      Buffer.from(fileOf('0xA', 'first')),
     );
     // A PoP failure still keeps what the review said.
-    expect(reviewFile(store, '42', bob, '2')).toBe(fileOf('0xB', 'junk'));
+    expect(reviewFile(store, '42', bob, '2')).toEqual(Buffer.from(fileOf('0xB', 'junk')));
     // Revoked and unknown reviews are not served.
     expect(reviewFile(store, '42', bob, '1')).toBeNull();
     expect(reviewFile(store, '42', alice, '9')).toBeNull();
@@ -326,7 +363,71 @@ describe('sellerReviews', () => {
   });
 });
 
+// A BOM and an invalid UTF-8 byte: decoding to text would change both, and with them the hash.
+const rawFile = () =>
+  Uint8Array.from([0xef, 0xbb, 0xbf, ...Buffer.from('{"c":"'), 0xff, ...Buffer.from('"}')]);
+
+describe('review file bytes', () => {
+  async function indexed() {
+    const { store, indexer } = setup({
+      head: 300,
+      feedback: [feedback(42n, alice, 1n, 80n, 150, 'a1')],
+      reviews: { a1: { ...okReview('0xA'), bytes: rawFile() } as ReviewVerification },
+    });
+    await indexer.tick();
+    return store;
+  }
+
+  it('keeps the exact bytes the indexer fetched', async () => {
+    const file = reviewFile(await indexed(), '42', alice, '1');
+    expect(file).toEqual(Buffer.from(rawFile()));
+    expect(keccak256(file!)).toBe(keccak256(rawFile()));
+  });
+
+  it('serves them as a JSON Buffer, byte for byte', async () => {
+    const res = { type: jest.fn(), send: jest.fn() };
+    res.type.mockReturnValue(res);
+    const req = { params: { agentId: '42', clientAddress: alice, feedbackIndex: '1' } };
+    reviewFileHandler(await indexed())(
+      req as unknown as Request,
+      res as unknown as Response,
+      jest.fn(),
+    );
+    expect(res.type).toHaveBeenCalledWith('application/json');
+    const sent = res.send.mock.calls[0][0];
+    expect(Buffer.isBuffer(sent)).toBe(true);
+    expect(sent).toEqual(Buffer.from(rawFile()));
+  });
+});
+
 describe('IndexStore migration', () => {
+  it('converts text review files to bytes, re-verifying those whose hash no longer matches', () => {
+    const path = join(mkdtempSync(join(tmpdir(), 'index-store-')), 'text.db');
+    new IndexStore(path).close();
+    const good = '{"comment":"ok"}';
+    const db = new Database(path);
+    const insert = db.prepare(
+      `INSERT INTO reviews (agent_id, client_address, feedback_index, block_number, log_index,
+         tx_hash, value, value_decimals, feedback_uri, feedback_hash, status, attempts, review_file)
+       VALUES ('42', ?, '1', 150, ?, '0x1', '80', 0, 'u', ?, 'valid', 1, ?)`,
+    );
+    insert.run('a', 0, keccak256(Buffer.from(good)), good); // text that still hashes right
+    insert.run('b', 1, keccak256(rawFile()), new TextDecoder().decode(rawFile())); // bytes lost
+    db.close();
+
+    const store = new IndexStore(path);
+    const [a, b] = store.reviewsFor('42');
+    expect(a).toMatchObject({ status: 'valid', reviewFile: Buffer.from(good) });
+    expect(b).toMatchObject({ status: 'pending', attempts: 0, reviewFile: null });
+    store.close();
+    const check = new Database(path);
+    const types = check
+      .prepare('SELECT typeof(review_file) AS t FROM reviews ORDER BY client_address')
+      .all();
+    check.close();
+    expect(types).toEqual([{ t: 'blob' }, { t: 'null' }]);
+  });
+
   it('adds the comment column and re-verifies valid reviews so their comments fill in', () => {
     const path = join(mkdtempSync(join(tmpdir(), 'index-store-')), 'old.db');
     const old = new Database(path);
@@ -364,14 +465,14 @@ describe('IndexStore migration', () => {
         itemId: 'i',
         blockTime: 1,
         comment: 'hi',
-        reviewFile: '{"a":1}',
+        reviewFile: Buffer.from('{"a":1}'),
       },
     );
     reopened.close();
     expect(new IndexStore(path).reviewsFor('42')[0]).toMatchObject({
       status: 'valid',
       comment: 'hi',
-      reviewFile: '{"a":1}',
+      reviewFile: Buffer.from('{"a":1}'),
     });
   });
 

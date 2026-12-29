@@ -4,7 +4,7 @@ import type { Store } from './db.js';
 /** The slice of Bee the batch manager needs (narrow, so tests can fake it). */
 export interface BatchBee {
   buyStorage(size: Size, duration: Duration, options?: PostageBatchOptions): Promise<BatchId>;
-  getPostageBatch(batchId: string): Promise<{ usable: boolean }>;
+  getPostageBatch(batchId: string): Promise<{ usable: boolean; duration: Duration }>;
 }
 
 export type BatchLookup = { batchId: string } | { retryAfter: number };
@@ -31,7 +31,12 @@ export class BatchManager {
     const key = agentId.toString();
     const row = this.store.getBatch(key);
 
-    if (row?.status === 'usable' && row.batchId) return { batchId: row.batchId };
+    if (row?.status === 'usable' && row.batchId) {
+      // A batch dies at the end of its TTL unless topped up: replace it instead of handing out
+      // envelopes no upload can use.
+      if (!(await this.hasExpired(row.batchId))) return { batchId: row.batchId };
+      this.store.setBatch(key, 'expired', row.batchId);
+    }
 
     if (row?.status === 'pending' && row.batchId) {
       // Bee answers 400 for a batch it has bought but not yet seen on-chain: that is "not usable
@@ -78,6 +83,16 @@ export class BatchManager {
       )
       .finally(() => this.inflight.delete(agentId));
     this.inflight.set(agentId, purchase);
+  }
+
+  /** True only when Bee says so; a transient error keeps the batch (the upload would tell). */
+  private async hasExpired(batchId: string): Promise<boolean> {
+    try {
+      return (await this.bee.getPostageBatch(batchId)).duration.toSeconds() <= 0;
+    } catch (err) {
+      // Bee forgets a batch once it has expired.
+      return (err as { status?: number }).status === 404;
+    }
   }
 
   private retry(): BatchLookup {

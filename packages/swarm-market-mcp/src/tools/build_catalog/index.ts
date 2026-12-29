@@ -8,8 +8,9 @@
  *
  * ACT wrapping is NOT done here. The caller uploads + ACT-wraps content first (e.g.
  * via swarm-mcp's upload_data with act: true, optionally combined with create_grantees
- * / patch_grantees) and passes the captured { actHistoryRef, granteeRef } in each
- * item's actSeed.
+ * / patch_grantees) and passes the captured { actHistoryRef, granteeRef } in each new
+ * item's actSeed. Re-publishing an item that already has a state feed (edit, version bump)
+ * needs no actSeed: the builder carries its current ACT refs forward.
  */
 import { Bee } from '@ethersphere/bee-js';
 import { SwarmCatalogBuilder } from '@solarpunk/swarm-catalog';
@@ -47,7 +48,8 @@ export async function buildCatalog(args: BuildCatalogArgs, bee: Bee): Promise<To
     return getToolErrorResponse('Missing required parameter: items.');
   }
 
-  // The builder validates the cold/hot key split at construction (throws if they match).
+  // The builder validates both signers at construction (throws on a malformed key) and warns,
+  // without throwing, when the cold and hot signers are the same key.
   let builder: SwarmCatalogBuilder;
   try {
     builder = new SwarmCatalogBuilder({
@@ -67,7 +69,9 @@ export async function buildCatalog(args: BuildCatalogArgs, bee: Bee): Promise<To
       // settles through the taxed path. Throws if a caller-supplied payTo points elsewhere.
       const payment = await resolvePayTo(entry.item.payment, entry.item.id);
       builder.stageItem({ ...entry.item, payment });
-      builder.seedActState(entry.item.id, entry.actSeed);
+      if (entry.actSeed) {
+        builder.seedActState(entry.item.id, entry.actSeed);
+      }
       if (entry.sampleData != null) {
         const sampleBytes =
           entry.sampleEncoding === 'base64'

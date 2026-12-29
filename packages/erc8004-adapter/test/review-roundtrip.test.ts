@@ -246,7 +246,7 @@ describe('findAnchoredPurchase', () => {
     return {
       getNewFeedbackEvents: jest.fn(async () => events),
       getFeedbackRevokedEvents: jest.fn(async () =>
-        revokedIndexes.map((feedbackIndex) => ({ feedbackIndex })),
+        revokedIndexes.map((feedbackIndex) => ({ agentId: AGENT_ID, feedbackIndex })),
       ),
     } as unknown as ReputationModule;
   }
@@ -271,6 +271,26 @@ describe('findAnchoredPurchase', () => {
       AGENT_ID,
       expect.objectContaining({ clientAddress: buyer.address, fromBlock: 90 }),
     );
+  });
+
+  it('without an agentId, finds a review of another agent citing the purchase', async () => {
+    const fake = new FakeBee();
+    // The buyer's review of agent 7 (same seller, shared splitter) already cites the purchase.
+    const sibling = await publish(fake, { index: 0n, txHash, agentId: 7n });
+    const entry = { ...sibling.entry, agentId: 7n };
+    // Its revocation index is agent 7's; an equal index revoked under agent 42 must not free it.
+    const rep = reputation([entry], [entry.feedbackIndex]);
+
+    const found = await findAnchoredPurchase(
+      { reputation: rep, bee: fake as unknown as Bee, config },
+      { clientAddress: buyer.address, txHash, fromBlock: 90 },
+    );
+    expect(found?.event).toBe(entry);
+    expect(rep.getNewFeedbackEvents).toHaveBeenCalledWith(
+      null,
+      expect.objectContaining({ clientAddress: buyer.address }),
+    );
+    expect(rep.getFeedbackRevokedEvents).toHaveBeenCalledWith(null, expect.anything());
   });
 
   it('frees the purchase once its review is revoked', async () => {

@@ -1,4 +1,11 @@
-import { serializeItem, serializeCatalog } from '../src/jsonld';
+import {
+  serializeItem,
+  serializeCatalog,
+  buildInlineMetadata,
+  contentTypeFromJsonLdType,
+  inlineMetadataFromItemDoc,
+  parseInlineMetadata,
+} from '../src/jsonld';
 import type { CatalogItem, ContentSpec } from '../src/types';
 
 const REF = 'a'.repeat(64);
@@ -44,6 +51,20 @@ describe('serializeItem — common envelope', () => {
 
   it('serializes storage as a typed SwarmStorage node', () => {
     expect(doc.storage).toEqual({ '@type': 'swarm-cat:SwarmStorage', reference: REF });
+  });
+
+  it('carries storage.contentSize when present (Appendix C.3)', () => {
+    const sized = serializeItem(
+      baseItem(
+        { type: 'text', encodingFormat: 'text/plain' },
+        { storage: { reference: REF, contentSize: 4096 } },
+      ),
+    );
+    expect(sized.storage).toEqual({
+      '@type': 'swarm-cat:SwarmStorage',
+      reference: REF,
+      contentSize: 4096,
+    });
   });
 
   it('maps payment entries with all required fields', () => {
@@ -315,5 +336,90 @@ describe('serializeCatalog', () => {
     expect(doc.name).toBe('Only a name');
     expect(doc).not.toHaveProperty('description');
     expect(doc).not.toHaveProperty('license');
+  });
+});
+
+describe('contentTypeFromJsonLdType', () => {
+  it('reverses the §7.4 co-typing for every content type', () => {
+    const specs: ContentSpec[] = [
+      { type: 'image', encodingFormat: 'image/png', width: 1, height: 1 },
+      { type: 'video', encodingFormat: 'video/mp4', width: 1, height: 1, duration: 'PT1S' },
+      { type: 'audio', encodingFormat: 'audio/mpeg', duration: 'PT1S' },
+      { type: 'text', encodingFormat: 'text/plain' },
+      { type: 'document', encodingFormat: 'application/pdf' },
+      { type: 'dataset', encodingFormat: 'text/csv' },
+      { type: 'bytes', encodingFormat: 'application/octet-stream' },
+    ];
+    for (const spec of specs) {
+      expect(contentTypeFromJsonLdType(serializeItem(baseItem(spec))['@type'])).toBe(spec.type);
+    }
+  });
+
+  it('returns undefined for an unknown @type', () => {
+    expect(contentTypeFromJsonLdType(['swarm-cat:CatalogItem'])).toBeUndefined();
+    expect(contentTypeFromJsonLdType('sc:Thing')).toBeUndefined();
+  });
+});
+
+describe('inline fork metadata (§5.5)', () => {
+  const item = baseItem(
+    { type: 'dataset', encodingFormat: 'text/csv' },
+    { tags: ['vision', 'labelled'], version: '1.0.0', lifecycle: 'deprecated' },
+  );
+
+  it('builds all nine §5.5 keys from the item', () => {
+    expect(buildInlineMetadata(item)).toEqual({
+      'swarm-cat:name': 'Test Item',
+      'swarm-cat:contentType': 'dataset',
+      'swarm-cat:encodingFormat': 'text/csv',
+      'swarm-cat:priceMinor': '1000000',
+      'swarm-cat:priceAsset': 'eip155:84532/erc20:0xUSDC',
+      'swarm-cat:tags': 'vision,labelled',
+      'swarm-cat:dateAdded': '2026-06-01T00:00:00.000Z',
+      'swarm-cat:version': '1.0.0',
+      'swarm-cat:lifecycle': 'deprecated',
+    });
+  });
+
+  it('writes empty strings for absent version and tags', () => {
+    const meta = buildInlineMetadata(baseItem({ type: 'text', encodingFormat: 'text/plain' }));
+    expect(meta['swarm-cat:version']).toBe('');
+    expect(meta['swarm-cat:tags']).toBe('');
+  });
+
+  it('round-trips through parseInlineMetadata', () => {
+    expect(parseInlineMetadata(buildInlineMetadata(item))).toEqual({
+      name: 'Test Item',
+      contentType: 'dataset',
+      encodingFormat: 'text/csv',
+      priceMinor: '1000000',
+      priceAsset: 'eip155:84532/erc20:0xUSDC',
+      tags: ['vision', 'labelled'],
+      dateAdded: '2026-06-01T00:00:00.000Z',
+      version: '1.0.0',
+      lifecycle: 'deprecated',
+    });
+  });
+
+  it('parses empty optional keys as absent', () => {
+    const parsed = parseInlineMetadata(
+      buildInlineMetadata(baseItem({ type: 'text', encodingFormat: 'text/plain' })),
+    );
+    expect(parsed?.tags).toEqual([]);
+    expect(parsed?.version).toBeUndefined();
+  });
+
+  it('returns null for missing or incomplete metadata (caller falls back to item.jsonld)', () => {
+    expect(parseInlineMetadata(null)).toBeNull();
+    expect(parseInlineMetadata({ 'Content-Type': 'application/ld+json' })).toBeNull();
+    const meta = buildInlineMetadata(item);
+    expect(parseInlineMetadata({ ...meta, 'swarm-cat:name': '' })).toBeNull();
+    expect(parseInlineMetadata({ ...meta, 'swarm-cat:contentType': 'hologram' })).toBeNull();
+    expect(parseInlineMetadata({ ...meta, 'swarm-cat:lifecycle': 'archived' })).toBeNull();
+  });
+
+  it('builds from a patched item.jsonld document', () => {
+    const doc = { ...serializeItem(item), lifecycle: 'retired' };
+    expect(inlineMetadataFromItemDoc(doc)['swarm-cat:lifecycle']).toBe('retired');
   });
 });

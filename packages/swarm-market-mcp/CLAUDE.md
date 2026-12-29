@@ -38,9 +38,11 @@ export interface BuildCatalogArgs {
 
 export interface BuildCatalogItem {
   item: CatalogItem; // from @solarpunk/swarm-catalog
-  // REQUIRED for every priced item: the ACT refs the caller captured when
-  // ACT-wrapping the content. Maps to builder.seedActState(itemId, ...).
-  actSeed: { actHistoryRef: string; granteeRef: string };
+  // The ACT refs the caller captured when ACT-wrapping the content. Maps to
+  // builder.seedActState(itemId, ...). Required for a new item (no state feed yet);
+  // optional and ignored for an item that already has one — its current refs
+  // (advanced by purchases) are carried forward, so re-publishing never revokes buyers.
+  actSeed?: { actHistoryRef: string; granteeRef: string };
   // Optional sample bytes (base64 or utf-8) → builder.stageSampleData(itemId, ...).
   sampleData?: string;
 }
@@ -59,7 +61,7 @@ export interface BuildCatalogItem {
 **Internal flow** (per item, then publish once):
 
 1. Construct `SwarmCatalogBuilder({ bee, catalogFeedSigner, itemStateFeedSigner, postageBatchId })`.
-2. For each item: `stageItem(item)` → `seedActState(item.id, actSeed)` → optional `stageSampleData` / top-level `setCatalogMeta`.
+2. For each item: `stageItem(item)` → `seedActState(item.id, actSeed)` (when given) → optional `stageSampleData` / top-level `setCatalogMeta`.
 3. `await builder.publish()` and return its result as structured content.
 
 **payTo resolution.** Before staging, each payment entry's `payTo` is resolved to the seller's
@@ -77,6 +79,30 @@ omitted and is filled in. Two **hard errors**, not warnings:
 `build_catalog` never sends a transaction. Without the splitter configured, `payTo` must be
 supplied explicitly (the pre-splitter behaviour).
 
+### `set_item_lifecycle`
+
+Changes the lifecycle of an item already in the catalog (spec §14.3). Args
+(`src/tools/set_item_lifecycle/models.ts`): `itemId`, `lifecycle` (`active` | `deprecated` |
+`retired`), optional `supersededBy` (replacement itemId), optional `postageBatchId`.
+
+Flow: read the catalog and check that `itemId` (and `supersededBy`, if given) is in it → error
+otherwise → `stageLifecycle(itemId, lifecycle, { supersededBy })` → `publish()`. The builder
+rewrites `item.jsonld` (`lifecycle`, `dateModified`, `swarm-cat:supersededBy`; back to `active`
+clears it), republishes the catalog, then pushes a state-feed update with the new lifecycle and
+catalog root, carrying the current ACT refs forward. An item without a state feed is updated in
+the catalog only (`stateFeeds: []`). Returns the `publish()` result plus `itemId`, `lifecycle`,
+`supersededBy`, `message`.
+
+### `delete_catalog_item` / `delete_catalog`
+
+`delete_catalog_item` (args: `itemIds[]`, optional `postageBatchId`) removes the listed items and
+republishes the catalog; `delete_catalog` (args: `confirm: true` — a safety latch — optional
+`postageBatchId`) removes every item. Both drop every fork under `/items/{itemId}/` (`item.jsonld`
+and samples) and return the `publish()` result plus `message` (`delete_catalog` also `removed`;
+an already-empty catalog returns `{ owner, removed: 0 }` without writing). Both builder-backed
+tools fail without writing anything if the catalog feed or a state feed cannot be read for any
+reason other than "never published" (404).
+
 ### `register_agent`
 
 Idempotent, convergent seller onboarding. Replaces the former `create_agent` and
@@ -86,9 +112,9 @@ registered.
 
 **Args** (`src/tools/register_agent/models.ts`): `name` and `description` are required; the rest
 are `image`, `version`, `x402`, `capabilities`, `catalogFeedOwner`, `postageBatchId`, `seller`,
-`refreshCard`, `fromBlock`, `dryRun`, `skipSplitter`.
+`refreshCard`, `fromBlock`, `dryRun`, `skipSplitter`, `agentWalletConsent` (see Agent wallet below).
 
-**Return:** `{ feedOwner, signer, chain, dryRun, identity, splitter, link, warnings, message }`.
+**Return:** `{ feedOwner, signer, chain, dryRun, identity, splitter, link, agentWallet, warnings, message }`.
 
 Three steps with deliberately different failure semantics, which is why each is reported
 separately rather than collapsed into one success flag:
@@ -219,6 +245,26 @@ export interface GetAgentArgs {
 
 **Return:** `{ agentId, agentURI, agentCard, catalog? }` where `catalog` is `{ owner, name?, description?, license?, items[] }`, or `null` (with `catalogNote`) if the card has no catalog service, or `{ owner, items: [], error }` if the feed is unreadable. `registrations[].agentId` (bigint) is stringified in the response.
 
+### `find_agents_by_metadata`
+
+Finds agents by an ERC-8004 metadata value (read-only `MetadataSet` event scan, no signer). Args
+(`src/tools/find_agents_by_metadata/models.ts`): `catalogFeedOwner` (semantic mode: scans
+`swarm_agent_id` for that owner, case-insensitive) **or** raw `metadataKey` + optional
+`metadataValue`; optional `fromBlock` (default: a recent window). Returns
+`{ metadataKey, agents: [{ agentId, agentURI, owner, metadataValue }], unresolved? }` —
+`unresolved` lists matches whose owner could not be read, so "no match" and "unreadable" differ.
+
+### `purchase_catalog_item`
+
+Buys an ACT-protected item from the seller's x402 server (buyer side, `BUYER_WALLET_PK`). Args:
+`itemId`, optional `x402Endpoint` (else `X402_ENDPOINT`), optional `granteePublicKey` (default:
+this Bee node's ACT publisher key). Flow: GET the 402 challenge → sign the EIP-712
+`PurchaseIntent` and the ERC-3009 `TransferWithAuthorization` (shared nonce + window) → settle
+with `X-Payment`. Records the purchase with the signed intent in the buyer store (see Buyer review
+tools). Returns `{ itemId, granteePublicKey, txHash, actHistoryRef, grantorPublicKey, message,
+data?, recordedForReview, warning? }` — `data` is a fulfillment payload some servers attach,
+passed through verbatim.
+
 ## Buyer review tools
 
 Spec: repo-root `CLAUDE.md` § "Review tools spec" (read it before changing these). All four run
@@ -238,8 +284,21 @@ Errors are returned as `"<code>: <message>"` (codes from the spec, e.g. `pop_inv
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `list_purchases`        | Local purchases + review state (`unreviewedOnly`)                                                                               | Finds the `txHash` to review                                                                                                                                            |
 | `submit_review`         | PoP pre-flight → chain check (no live review) → build review (salt) → envelopes (or `postageBatchId`) → upload → `giveFeedback` | Resumable: after upload, `review_state = uploaded`; a re-run with the same review anchors without re-uploading. Waits up to `MAX_BATCH_WAIT_MS` for a new seller batch. |
-| `revoke_review`         | `revokeFeedback` by `txHash` or `agentId` + `feedbackIndex`                                                                     | Frees the purchase for a replacement review                                                                                                                             |
+| `revoke_review`         | `revokeFeedback` by `txHash` or `agentId` + `feedbackIndex`                                                                     | Frees the purchase for a replacement review. Another wallet's entry → `not_review_owner`                                                                                |
 | `get_seller_reputation` | Indexer answer, or (no indexer / `verify`) census + per-review `verifyReview` + `verifyPoP` from chain                          | Read-only, no wallet needed. Reviews before `fromBlock` are counted, not verified (`unscanned`).                                                                        |
+
+**`submit_review` envelopes.** Requests carry at most `maxChunksPerRequest` addresses each (each
+signed separately, same purchase; envelopes merged). `batch_unavailable` is retried after
+`retryAfter`, at least `MIN_BATCH_RETRY_MS` (1 s) apart, within `MAX_BATCH_WAIT_MS` per call.
+Service `ApiError` codes pass through as-is; an unknown refusal becomes `envelope_denied`.
+
+**`get_seller_reputation` `sample`** never changes the score. Without an indexer the score is
+computed here, so every live review in the scan is checked and `sample` only trims `reviews`. With
+an indexer (`verify`), the sampled reviews are checked plus those reviewers' earlier reviews, since
+rule 4 (earliest valid review from the payer wins) depends on them. Rule 4 spans the seller's
+agents: a review whose purchase an earlier review of a sibling agent (shared splitter) already
+claims is `purchase_already_reviewed` (`purchaseClaim` → adapter `findAnchoredPurchase` without
+`agentId`).
 
 **Purchase store (`src/buyer-store.ts`).** `purchase_catalog_item` records every settled purchase
 with the **signed `PurchaseIntent`** in SQLite (`BUYER_DB_PATH`). The intent exists only at purchase
@@ -248,6 +307,20 @@ store write does not fail the purchase (the buyer already paid) but is reported
 (`recordedForReview: false` + `warning`). `review_state` is a resume hint — the chain is
 authoritative (`submit_review` always re-checks with `findAnchoredPurchase`).
 
+**`get_seller_reputation` details.** The census (`getClients` + `readAllFeedback` at
+`checkpoint.block`) runs on `ARCHIVE_RPC_URL` when set (`readChain().archive`), else `RPC_URL`.
+After it, a paged scan from `checkpoint.block + 1` to the head reports
+`verification.newerEvents` / `upToDate`: newer events mean the indexer is behind, not an omission,
+so they never flip `censusComplete`. An id the IdentityRegistry doesn't know (`ownerOf` reverts)
+→ `agent_not_found`. **Marketplace service unreachable** (`marketplace_missing` /
+`marketplace_unavailable`) → chain-only terms (`chainOnlyTerms` / `chainOnlyPoPConfig` in
+`src/reviews.ts`): registries + chain id from the `ERC8004_CHAIN` adapter defaults, factory from
+`SPLITTER_FACTORY_ADDRESS`, accepted splitter terms = the genuine clone's own creation terms (the
+service accepts every clone's terms anyway), accepted token = the one the signed intent names, no
+value floor, ERC-8004 default 0–100 scale. The result is `source: "chain"` with these weaker checks
+listed in `limitations`. No factory configured, or the indexer failed and the chain path failed
+too → `indexer_unavailable`.
+
 ## Caller responsibilities (NOT done by this tool)
 
 Two §12.2 steps are the caller's, exactly as in `swarm-catalog`:
@@ -255,7 +328,7 @@ Two §12.2 steps are the caller's, exactly as in `swarm-catalog`:
 1. **Upload the priced content to Swarm first** (ACT-protected), then pass its reference as both `item.id` and `item.storage.reference`.
 2. **ACT-wrap the content** (e.g. via `swarm-mcp`'s `upload_data` with `act: true`, optionally combined with `create_grantees` / `patch_grantees`), capture the initial `actHistoryRef` + `granteeRef`, and pass them in `actSeed`.
 
-The tool throws if any priced item is missing its `actSeed` (the builder enforces this).
+The tool fails if a new item (no state feed yet) is missing its `actSeed` (the builder enforces this). Items that already have a state feed need none.
 
 ## Load-bearing invariants (do not violate)
 
@@ -273,7 +346,7 @@ The tool throws if any priced item is missing its `actSeed` (the builder enforce
 | `BEE_FEED_PK`              | Catalog feed signer private key (cold key)                                                    |
 | `ITEM_STATE_FEED_PK`       | Per-item state feed signer private key (hot key) — MUST differ from `BEE_FEED_PK`             |
 | `POSTAGE_BATCH_ID`         | Postage stamp batch ID for uploads                                                            |
-| `RPC_URL`                  | EVM RPC endpoint for `get_agent` reads (default `https://sepolia.base.org`)                   |
+| `RPC_URL`                  | EVM RPC endpoint for every chain tool (default `https://sepolia.base.org`)                    |
 | `ERC8004_CHAIN`            | Chain key for the ERC-8004 client (default `base-sepolia`)                                    |
 | `SPLITTER_FACTORY_ADDRESS` | `SplitterFactory` for the seller's clone; blank = the one `MARKETPLACE_SERVICE_URL` publishes |
 | `AGENT_PAYMENT_ADDRESS`    | Seller whose clone becomes `payment[].payTo` in `build_catalog`                               |
@@ -283,8 +356,8 @@ The tool throws if any priced item is missing its `actSeed` (the builder enforce
 | `PAYMENT_RPC_URL`          | Reads the payment token's EIP-712 domain at purchase time                                     |
 | `X402_ENDPOINT`            | Fallback x402 base URL for `purchase_catalog_item`                                            |
 | `BUYER_DB_PATH`            | Buyer purchase + review store, default `./data/buyer.db`                                      |
-| `MARKETPLACE_SERVICE_URL`  | Marketplace backend: review config, envelopes, (later) indexer                                |
-| `ARCHIVE_RPC_URL`          | Archive node for PoP's past-state reads; falls back to `RPC_URL`                              |
+| `MARKETPLACE_SERVICE_URL`  | Marketplace backend: review config, envelopes, reputation indexer, factory address            |
+| `ARCHIVE_RPC_URL`          | Archive node for PoP's past-state reads and the census; falls back to `RPC_URL`               |
 | `LOG_RANGE_MAX`            | `eth_getLogs` page size (provider block-range cap), default 200                               |
 
 ## Package skeleton (match `swarm-mcp`)
@@ -298,9 +371,12 @@ src/
   mcp-service.ts      — SwarmMarketMCPServer class wrapping McpServer; constructs the
                         Bee client, declares capabilities, and dispatches CallToolRequest
                         via a switch on request.params.name
-  config.ts           — default-exported config object reading env (BEE_API_URL,
-                        BEE_FEED_PK, ITEM_STATE_FEED_PK, POSTAGE_BATCH_ID)
+  config.ts           — default-exported config object reading every env variable in
+                        the table above (bee, chain, payment, splitter, review groups)
   constants.ts        — package constants / defaults
+  reviews.ts          — review-tool plumbing: marketplace client, terms, chain wiring
+  buyer-store.ts      — buyer purchase + review store (SQLite)
+  splitter.ts, agent-identity.ts, agent-wallet.ts — seller onboarding helpers
   schemas/
     index.ts          — barrel re-exporting tool schemas
     tools.ts          — exported tools array (JSON-Schema; see dual-schema note below)
@@ -309,6 +385,12 @@ src/
     build_catalog/
       index.ts        — buildCatalog(args, bee) tool fn
       models.ts       — BuildCatalogArgs / BuildCatalogItem types
+    set_item_lifecycle/
+      index.ts        — setItemLifecycle(args, bee) tool fn
+      models.ts       — SetItemLifecycleArgs
+    …                 — one directory per tool (index.ts + models.ts)
+    submit_review/    — review tools also have run.ts: the logic with injected
+      run.ts            dependencies (tested in test/); index.ts only wires clients
   utils/
     index.ts          — getResponseWithStructuredContent, getToolErrorResponse, ToolResponse
 ```

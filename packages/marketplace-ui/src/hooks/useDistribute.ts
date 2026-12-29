@@ -21,20 +21,31 @@ export function useDistribute(
   splitter: Address,
 ): TxLifecycle & { distribute: () => Promise<void> } {
   const lifecycle = useTxLifecycle();
-  const { client, refresh } = useMarketplace();
+  const { client, refresh, setBatchSweep } = useMarketplace();
   const { requireWalletClient } = useWallet();
 
   const distribute = useCallback(async () => {
     const tokens = erc20Currencies(config.currencies).map((c) => c.address);
 
-    await lifecycle.run(
+    const outcome = await lifecycle.run(
       async () => distributeMany(requireWalletClient(), splitter, tokens),
       async (hash) => client.waitForTransactionReceipt({ hash }),
     );
 
+    // A row swept on its own is no longer one the last batch skipped.
+    if (outcome.status === 'confirmed') {
+      const key = splitter.toLowerCase();
+      setBatchSweep((prev) => {
+        if (!prev.skipped.has(key)) return prev;
+        const skipped = new Map(prev.skipped);
+        skipped.delete(key);
+        return { ...prev, skipped };
+      });
+    }
+
     // Confirmed or not, re-read: a revert still means the on-screen numbers are worth rechecking.
     await refresh();
-  }, [lifecycle, client, refresh, requireWalletClient, splitter]);
+  }, [lifecycle, client, refresh, requireWalletClient, splitter, setBatchSweep]);
 
   return { ...lifecycle, distribute };
 }

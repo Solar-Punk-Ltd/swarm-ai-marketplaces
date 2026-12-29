@@ -55,10 +55,13 @@ const catalogItemSchema = z.object({
 
 const buildCatalogItemSchema = z.object({
   item: catalogItemSchema,
-  actSeed: z.object({
-    actHistoryRef: z.string().min(1),
-    granteeRef: z.string().min(1),
-  }),
+  // Required by the builder only for items with no state feed yet (checked at publish).
+  actSeed: z
+    .object({
+      actHistoryRef: z.string().min(1),
+      granteeRef: z.string().min(1),
+    })
+    .optional(),
   sampleData: z.string().optional(),
   // How to interpret sampleData before upload. 'utf8' (default) uploads the string
   // bytes as-is; 'base64' decodes to raw bytes first (required for binary samples
@@ -85,6 +88,15 @@ export const getAgentSchema = z.object({
 
 export const deleteCatalogItemSchema = z.object({
   itemIds: z.array(z.string().min(1)).min(1, { message: 'Missing required parameter: itemIds.' }),
+  postageBatchId: z.string().optional(),
+});
+
+export const setItemLifecycleSchema = z.object({
+  itemId: z.string().min(1, { message: 'Missing required parameter: itemId.' }),
+  lifecycle: z.enum(['active', 'deprecated', 'retired'], {
+    message: 'lifecycle must be one of: active, deprecated, retired.',
+  }),
+  supersededBy: z.string().min(1).optional(),
   postageBatchId: z.string().optional(),
 });
 

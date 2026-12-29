@@ -3,8 +3,9 @@
  *
  * Removes one or more items from a Swarm catalog. Thin orchestration layer over
  * SwarmCatalogBuilder: stages a removal per itemId, then publish() copy-on-writes a
- * new catalog Mantaray with those /items/{itemId}/ forks dropped and pushes the
- * catalog feed update.
+ * new catalog Mantaray with every fork under those /items/{itemId}/ prefixes (item.jsonld
+ * and samples) dropped and pushes the catalog feed update. An itemId not in the catalog
+ * is skipped with a warning.
  *
  * Swarm chunks are immutable — this does not erase uploaded content; it makes the
  * catalog feed resolve to a Mantaray that no longer references the removed items.
@@ -48,7 +49,8 @@ export async function deleteCatalogItem(
     return getToolErrorResponse('Missing required parameter: itemIds.');
   }
 
-  // The builder validates the cold/hot key split at construction (throws if they match).
+  // The builder validates both signers at construction (throws on a malformed key) and warns,
+  // without throwing, when the cold and hot signers are the same key.
   let builder: SwarmCatalogBuilder;
   try {
     builder = new SwarmCatalogBuilder({

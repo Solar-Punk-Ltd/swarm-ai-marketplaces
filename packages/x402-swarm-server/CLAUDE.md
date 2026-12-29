@@ -25,7 +25,7 @@ Read before implementing:
 | No purchase record                      | SQLite purchase record written at step 9       |
 | Ad-hoc error responses                  | `ApiError` envelope with typed error codes     |
 
-Keep the existing x402 middleware integration (`@x402/express`, `paymentMiddleware`) — its role doesn't change, but it now wraps the new endpoint.
+The three-phase flow is implemented by hand in `src/purchase.ts`, not with `@x402/express` `paymentMiddleware`: the standard middleware cannot emit the custom 402 challenge (`extra.purchaseIntentDomain`) or verify the `PurchaseIntent`. The server calls the facilitator over HTTP (`src/facilitator.ts`).
 
 ## New endpoint
 
@@ -70,9 +70,11 @@ Return `402 Payment Required` with x402 challenge body. The `extra` block MUST i
 
 Run the 12-step verification. See §11.5 for full details.
 
+The body's `granteePublicKey` is optional; the grant always goes to the signed intent's `granteePublicKey`. A body key naming a different key (compared in compressed form) → `400 intent_malformed`.
+
 ### Phase 3 — success
 
-Return `200 OK` with `ActGrantResult` body (type from `swarm-catalog`).
+Return `200 OK` with `ActGrantResult` body (type from `swarm-catalog`) and an `X-Payment-Response` header: base64 JSON x402 settlement response `{ success: true, transaction, network, payer }` (`network` = x402 network name, e.g. `base-sepolia`).
 
 ## 12-step verification (§11.5)
 
@@ -109,30 +111,36 @@ Steps 1–8 are reversible (no state change on failure). Steps 9–11 are commit
 7. Check nonce freshness (query nonce store — do NOT write yet)
    → 409 intent_replay
 
-8. Facilitator /verify
-   → 402 payment_verify_failed
+8. Facilitator /verify — at the facilitator advertised for the matched entry
+   (catalog `facilitator`, else FACILITATOR_URL)
+   → 402 payment_verify_failed (also on transport errors: HTTP error, unreachable, token RPC read)
 
 ── POINT OF NO RETURN ──
 
 9. Facilitator /settle → txHash
    → 502 payment_settle_failed (retryable)
    → WRITE nonce to nonce store HERE (prevents replay; only burns nonce once payment is confirmed)
-   → WRITE purchase record (consumerAddress, itemId, txHash, settledAt) HERE
+   → WRITE purchase record (consumerAddress, itemId, txHash, settledAt, payTo) HERE
+   → a store failure here is logged (purchase_record_failed) and does NOT skip step 10
 
-10. ACT grant: bee.patchGrantees(itemRef, actHistoryRef, [granteePublicKey])
-    → 500 act_grant_failed (retryable, publisher MUST retry)
+10. ACT grant: bee.patchGrantees(postageBatchId, granteeRef, actHistoryRef, { add: [granteePublicKey] })
+    → serialized per itemId (GrantCoordinator, src/grants.ts); patches from the latest state
+      this process granted, unless the feed's dateModified is newer
+    → retried with backoff (ACT_GRANT_RETRY_*); after the budget → 500 act_grant_failed
     → capture new actHistoryRef + granteeRef
 
 11. State feed write: update CatalogItemState via state.ts from swarm-catalog
-    → log state_feed_failed but DO NOT fail the response (grant already issued)
-    → publisher must retry state feed write in background
+    → runs after the response, outside the grant lock; chained per item, always writes the
+      latest granted state (an older state never overwrites a newer one)
+    → retried with backoff (STATE_FEED_RETRY_*) until it converges (§14.1)
+    → on exhaustion log state_feed_failed; never fails the response (grant already issued)
 
 12. Return ActGrantResult
 ```
 
 ## Storage — SQLite (better-sqlite3)
 
-Two tables in a single local DB file:
+Two tables in a single local DB file (`pay_to` is added by an additive migration for older DBs):
 
 ```sql
 CREATE TABLE nonces (
@@ -201,7 +209,17 @@ PURCHASE_INTENT_DOMAIN_CONTRACT  — verifyingContract address for EIP-712 domai
 DB_PATH                 — path to SQLite DB file (default: ./data/store.db)
 SPLITTER_ADDRESS        — this seller's RevenueSplitter clone; pins the accepted settlement
                           destination (optional — unset disables the step-5b guard)
+ACT_GRANT_RETRY_ATTEMPTS / _BASE_MS / _MAX_MS
+                        — step-10 grant retry: attempts (5), first delay (500), delay cap (8000)
+STATE_FEED_RETRY_ATTEMPTS / _BASE_MS / _MAX_MS
+                        — step-11 state-feed retry: attempts (8), first delay (500), cap (30000)
 ```
+
+## Concurrency
+
+Grant coordination is in memory (`GrantCoordinator`): run **one server process per state-feed
+signer**. Several replicas granting for the same items would fork the grantee list and need a
+shared lock or a single grant worker.
 
 ## Prototype exclusions
 
@@ -210,7 +228,8 @@ Do NOT implement:
 - `GET /v1/catalog` pass-through (§10.4)
 - `GET /v1/state/:itemId` pass-through (§10.5)
 - Recovery endpoint for `act_grant_failed` retry (§11.5)
-- Background retry queue for failed state feed writes
+- Durable (cross-restart) retry queue for failed state feed writes (in-process retry with backoff
+  is implemented)
 
 ## Dependencies
 

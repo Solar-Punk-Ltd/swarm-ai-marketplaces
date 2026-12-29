@@ -140,7 +140,7 @@ describe('BatchTopUpJob', () => {
     const manager = new BatchManager(
       {
         buyStorage: jest.fn(async () => new BatchId(newBatch)),
-        getPostageBatch: jest.fn(async () => ({ usable: true })),
+        getPostageBatch: jest.fn(async () => ({ usable: true, duration: Duration.fromDays(30) })),
       },
       store,
       { sizeMb: 1, ttlDays: 30, retryAfterSeconds: 60 },

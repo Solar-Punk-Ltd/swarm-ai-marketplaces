@@ -24,6 +24,7 @@ function deps(store: BuyerStore, overrides: Partial<RevokeReviewDeps> = {}) {
       tag2: '',
       isRevoked: false,
     })),
+    otherReviewers: jest.fn(async (): Promise<string[]> => []),
     revokeFeedback: jest.fn(async () => '0xrevoke'),
     ...overrides,
   } satisfies RevokeReviewDeps;
@@ -75,6 +76,30 @@ describe('runRevokeReview', () => {
       code: 'already_revoked',
     });
     expect(revoked.revokeFeedback).not.toHaveBeenCalled();
+  });
+
+  it("reports not_review_owner for another wallet's entry", async () => {
+    const other = Wallet.createRandom().address;
+    const d = deps(anchoredStore(), {
+      getFeedback: jest.fn(async () => Promise.reject(new Error('index out of bounds'))),
+      otherReviewers: jest.fn(async () => [other]),
+    });
+    await expect(runRevokeReview({ agentId: '42', feedbackIndex: '7' }, d)).rejects.toMatchObject({
+      code: 'not_review_owner',
+      details: { owners: [other] },
+    });
+    expect(d.otherReviewers).toHaveBeenCalledWith(42n, 7n);
+    expect(d.revokeFeedback).not.toHaveBeenCalled();
+  });
+
+  it('falls back to review_not_found when the owner lookup fails', async () => {
+    const d = deps(anchoredStore(), {
+      getFeedback: jest.fn(async () => Promise.reject(new Error('revert'))),
+      otherReviewers: jest.fn(async () => Promise.reject(new Error('rpc down'))),
+    });
+    await expect(runRevokeReview({ txHash: TX }, d)).rejects.toMatchObject({
+      code: 'review_not_found',
+    });
   });
 });
 

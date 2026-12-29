@@ -200,6 +200,7 @@ export async function verifyPurchaseIntent(
       asset: match.asset,
       amount: match.amount,
       payTo: match.payTo,
+      ...(match.facilitator ? { facilitator: match.facilitator } : {}),
     },
   };
 }

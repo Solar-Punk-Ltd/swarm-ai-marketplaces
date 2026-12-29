@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { generateAgentCard, type AgentCard } from '@solarpunk/erc8004-adapter';
+import { isAddress } from 'ethers';
 
 interface Props {
   onClose: () => void;
@@ -11,10 +12,14 @@ export default function AddAgentModal({ onClose, onSave }: Props) {
   const [description, setDescription] = useState('');
   const [imageUrl, setImageUrl] = useState('');
   const [x402Endpoint, setX402Endpoint] = useState('');
-  const [swarmEndpoint, setSwarmEndpoint] = useState('');
+  const [catalogFeedOwner, setCatalogFeedOwner] = useState('');
   const [capabilities, setCapabilities] = useState<string[]>([]);
   const [capInput, setCapInput] = useState('');
-  const [errors, setErrors] = useState<{ name?: string; description?: string }>({});
+  const [errors, setErrors] = useState<{
+    name?: string;
+    description?: string;
+    catalogFeedOwner?: string;
+  }>({});
   const capInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -52,6 +57,9 @@ export default function AddAgentModal({ onClose, onSave }: Props) {
     const errs: typeof errors = {};
     if (!name.trim()) errs.name = 'Name is required';
     if (!description.trim()) errs.description = 'Description is required';
+    if (catalogFeedOwner.trim() && !isAddress(catalogFeedOwner.trim())) {
+      errs.catalogFeedOwner = 'Must be a 0x-prefixed address';
+    }
     if (Object.keys(errs).length) {
       setErrors(errs);
       return;
@@ -59,7 +67,10 @@ export default function AddAgentModal({ onClose, onSave }: Props) {
 
     const services = [];
     if (x402Endpoint.trim()) services.push({ name: 'x402', endpoint: x402Endpoint.trim() });
-    if (swarmEndpoint.trim()) services.push({ name: 'swarm', endpoint: swarmEndpoint.trim() });
+    // The catalog entry point: the address that signs the seller's catalog feed.
+    if (catalogFeedOwner.trim()) {
+      services.push({ name: 'swarm-ai-catalog', endpoint: catalogFeedOwner.trim() });
+    }
 
     const card = generateAgentCard({
       name: name.trim(),
@@ -164,12 +175,12 @@ export default function AddAgentModal({ onClose, onSave }: Props) {
             />
           </Field>
 
-          <Field label="Swarm Endpoint">
+          <Field label="Catalog Feed Owner" error={errors.catalogFeedOwner}>
             <input
-              value={swarmEndpoint}
-              onChange={(e) => setSwarmEndpoint(e.target.value)}
-              placeholder="https://swarm.feed"
-              style={inputStyle(false)}
+              value={catalogFeedOwner}
+              onChange={(e) => setCatalogFeedOwner(e.target.value)}
+              placeholder="0xabcd…1234"
+              style={inputStyle(Boolean(errors.catalogFeedOwner))}
             />
           </Field>
 

@@ -117,12 +117,12 @@ export function agentCardFeedUrl(feedPrivateKey: string, topic = AGENT_CARD_TOPI
  * Agent Card in the future without changing the on-chain agentURI — the feed
  * URL always resolves to the latest version.
  *
- * @param card            The AgentCard to upload.
- * @param beeApiUrl       Base URL of the Bee node (e.g. "http://localhost:1633").
- * @param postageBatchId  A valid usable postage stamp batch ID (64-char hex).
- * @param feedPrivateKey  Hex private key used to sign feed updates (with or without 0x prefix).
- * @param topic           Feed topic. Defaults to "agent-card". Non-hex strings are SHA-256 hashed to 32 bytes.
- * @returns               Content reference, a direct bzz:// URL, and the feed URL for the latest version.
+ * @param card        The AgentCard to upload.
+ * @param topic       Feed topic. Defaults to AGENT_CARD_TOPIC. Non-hex strings are SHA-256 hashed to 32 bytes.
+ * @param beeApiUrl   Base URL of the Bee node. Defaults to BEE_API_URL (http://localhost:1633).
+ * @param batchId     Postage batch ID (64-char hex). Defaults to BEE_POSTAGE_STAMP.
+ * @param privateKey  Hex private key that signs feed updates (with or without 0x). Defaults to BEE_FEED_PK.
+ * @returns              Content reference, a direct bzz:// URL, and the feed URL for the latest version.
  */
 export async function uploadAgentCard(
   card: AgentCard,

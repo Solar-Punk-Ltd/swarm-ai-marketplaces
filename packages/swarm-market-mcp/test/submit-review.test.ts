@@ -186,7 +186,12 @@ describe('runSubmitReview', () => {
   it('reports already_reviewed when the chain has a live review, and syncs the store', async () => {
     const store = storeWithPurchase();
     const anchored = {
-      event: { feedbackIndex: 3n, feedbackURI: 'swarm-feed://x', feedbackHash: '0xab' },
+      event: {
+        agentId: 42n,
+        feedbackIndex: 3n,
+        feedbackURI: 'swarm-feed://x',
+        feedbackHash: '0xab',
+      },
       review: {},
     } as never;
     const d = deps(store, { findAnchoredPurchase: jest.fn(async () => anchored) });
@@ -269,5 +274,103 @@ describe('runSubmitReview', () => {
     const err = Object.assign(new Error('insufficient funds'), { code: 'INSUFFICIENT_FUNDS' });
     const d = deps(storeWithPurchase(), { postFeedback: jest.fn(async () => Promise.reject(err)) });
     await expectCode(runSubmitReview(args, d), 'insufficient_gas');
+  });
+
+  it('splits a long review into envelope requests of at most maxChunksPerRequest', async () => {
+    const d = deps(storeWithPurchase(), { terms: { ...terms, maxChunksPerRequest: 2 } });
+    const result = await runSubmitReview({ ...args, comment: 'x'.repeat(20_000) }, d);
+
+    const bodies = d.marketplace.requestEnvelopes.mock.calls.map(
+      (c) => c[0] as EnvelopeRequestBody,
+    );
+    const [prepared, stampFor] = d.uploadChunks.mock.calls[0] as unknown as [
+      { chunkAddresses: string[] },
+      (a: string) => unknown,
+    ];
+    expect(prepared.chunkAddresses.length).toBeGreaterThan(4);
+    expect(bodies).toHaveLength(Math.ceil(prepared.chunkAddresses.length / 2));
+    expect(bodies.flatMap((b) => b.chunkAddresses)).toEqual(prepared.chunkAddresses);
+    for (const body of bodies) {
+      expect(body.chunkAddresses.length).toBeLessThanOrEqual(2);
+      const signer = recoverEnvelopeRequestSigner(
+        envelopeRequestDomain(CHAIN_ID, FACTORY),
+        {
+          agentId: 42n,
+          txHash: TX,
+          chunkAddresses: body.chunkAddresses,
+          timestamp: BigInt(body.timestamp),
+        },
+        body.signature,
+      );
+      expect(signer).toBe(buyer.address);
+    }
+    for (const address of prepared.chunkAddresses) expect(stampFor(address)).toBeDefined();
+    expect(result.storage).toBe('marketplace-envelopes');
+  });
+
+  it('retries batch_unavailable per request within the split', async () => {
+    const d = deps(storeWithPurchase(), { terms: { ...terms, maxChunksPerRequest: 2 } });
+    const real = d.marketplace.requestEnvelopes.getMockImplementation()!;
+    d.marketplace.requestEnvelopes
+      .mockImplementationOnce(real)
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 503,
+        error: { error: 'batch_unavailable', message: 'not yet', details: { retryAfter: 5 } },
+      })
+      .mockImplementation(real);
+    await runSubmitReview({ ...args, comment: 'x'.repeat(20_000) }, d);
+    expect(d.sleep).toHaveBeenCalledWith(5_000);
+    const second = d.marketplace.requestEnvelopes.mock.calls[1][0] as EnvelopeRequestBody;
+    const retried = d.marketplace.requestEnvelopes.mock.calls[2][0] as EnvelopeRequestBody;
+    expect(retried.chunkAddresses).toEqual(second.chunkAddresses);
+  });
+
+  it.each([0, undefined])(
+    'waits at least a second between batch retries (retryAfter %s) and stops',
+    async (retryAfter) => {
+      const d = deps(storeWithPurchase());
+      d.marketplace.requestEnvelopes.mockResolvedValue({
+        ok: false,
+        status: 503,
+        error: {
+          error: 'batch_unavailable',
+          message: 'not yet',
+          details: retryAfter === undefined ? undefined : { retryAfter },
+        },
+      });
+      await expectCode(runSubmitReview(args, d), 'batch_unavailable');
+      expect(d.sleep).toHaveBeenCalledWith(1_000);
+      expect(d.sleep.mock.calls.every(([ms]) => ms >= 1_000)).toBe(true);
+      expect(d.sleep).toHaveBeenCalledTimes(120); // MAX_BATCH_WAIT_MS / 1 s
+    },
+  );
+
+  it.each([
+    'bad_request_signature',
+    'request_expired',
+    'too_many_chunks',
+    'pop_already_claimed',
+    'pop_invalid',
+  ])('passes the service error %s through unchanged', async (code) => {
+    const d = deps(storeWithPurchase());
+    d.marketplace.requestEnvelopes.mockResolvedValue({
+      ok: false,
+      status: 400,
+      error: { error: code, message: 'refused', details: { reason: 'r' } },
+    });
+    const err = (await runSubmitReview(args, d).catch((e: unknown) => e)) as ReviewToolError;
+    expect(err.code).toBe(code);
+    expect(err.details).toMatchObject({ status: 400, reason: 'r' });
+  });
+
+  it('maps an unknown refusal to envelope_denied', async () => {
+    const d = deps(storeWithPurchase());
+    d.marketplace.requestEnvelopes.mockResolvedValue({
+      ok: false,
+      status: 502,
+      error: { error: 'http_error', message: 'HTTP 502' },
+    });
+    await expectCode(runSubmitReview(args, d), 'envelope_denied');
   });
 });

@@ -5,7 +5,7 @@
  * `3N` requests per tick becomes `3N` uncoordinated timers against a rate-limited node.
  */
 import { createContext, useCallback, useContext, useMemo, useRef, useState } from 'react';
-import type { ReactNode } from 'react';
+import type { Dispatch, ReactNode, SetStateAction } from 'react';
 import { createPublicClient, http } from 'viem';
 import type { Address, PublicClient } from 'viem';
 import { config } from '../config/env';
@@ -66,6 +66,22 @@ const splitterSetKey = (registry: Registry) =>
     .sort()
     .join(',');
 
+/**
+ * What the last "Distribute all" did to each row, keyed by lower-cased splitter address. Lives here
+ * because the treasury button starts the batch while the seller rows show its effect.
+ */
+export interface BatchSweep {
+  /** Clones in the batch transaction while it is pending (until the refresh after its receipt). */
+  pending: ReadonlySet<string>;
+  /**
+   * Clones the factory passed over (`DistributeSkipped`) -> symbols of the tokens skipped. Kept
+   * until the next batch, or until the row's own Distribute confirms.
+   */
+  skipped: ReadonlyMap<string, readonly string[]>;
+}
+
+export const EMPTY_BATCH_SWEEP: BatchSweep = { pending: new Set(), skipped: new Map() };
+
 interface HistoryCursor {
   splitters: string;
   throughBlock: bigint;
@@ -95,6 +111,9 @@ export interface MarketplaceState {
    * is configured.
    */
   reputations: ReputationIndex;
+  /** Per-row state of the batch sweep. Written by `useDistributeAll` and `useDistribute`. */
+  batchSweep: BatchSweep;
+  setBatchSweep: Dispatch<SetStateAction<BatchSweep>>;
   /** Force an immediate refresh, e.g. right after a transaction confirms. */
   refresh: () => Promise<void>;
 }
@@ -120,6 +139,7 @@ export function MarketplaceProvider({ children }: { children: ReactNode }) {
   const [balances, setBalances] = useState<BalanceSnapshot>();
   const [history, setHistory] = useState<History>(EMPTY_HISTORY);
   const [reputations, setReputations] = useState<ReputationIndex>(EMPTY_REPUTATIONS);
+  const [batchSweep, setBatchSweep] = useState<BatchSweep>(EMPTY_BATCH_SWEEP);
   const [loading, setLoading] = useState(true);
   const [stale, setStale] = useState(false);
   const [error, setError] = useState<string>();
@@ -395,6 +415,8 @@ export function MarketplaceProvider({ children }: { children: ReactNode }) {
       agentLinks,
       history,
       reputations,
+      batchSweep,
+      setBatchSweep,
       refresh,
     }),
     [
@@ -409,6 +431,7 @@ export function MarketplaceProvider({ children }: { children: ReactNode }) {
       fundedSplitters,
       agentLinks,
       reputations,
+      batchSweep,
       refresh,
     ],
   );

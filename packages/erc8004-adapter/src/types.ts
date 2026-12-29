@@ -8,6 +8,14 @@ export interface ERC8004Config {
     identityRegistry?: string;
     reputationRegistry?: string;
   };
+  /**
+   * EVM chain id (EIP-712 domain, CAIP-10 `eip155:<chainId>` ids). Required for a `chain` that is
+   * not pre-configured, unless the client is built with `createERC8004ClientFromProvider`, which
+   * reads it from the provider. For a pre-configured chain it must match the default.
+   */
+  chainId?: bigint | number;
+  /** First block to scan for registry events. Defaults to the chain default, or 0 on custom chains. */
+  deployBlock?: number;
 }
 
 export interface MetadataEntry {

@@ -52,12 +52,21 @@ describe('readItemState', () => {
     expect(downloadData).toHaveBeenCalledWith(STATE_REF);
   });
 
-  it('throws NoStateFeedError when the feed has never been initialized', async () => {
-    const downloadPayload = jest.fn().mockRejectedValue(new Error('not found'));
+  it('throws NoStateFeedError when the feed has never been initialized (404)', async () => {
+    const notFound = Object.assign(new Error('not found'), { status: 404 });
+    const downloadPayload = jest.fn().mockRejectedValue(notFound);
     const bee = { makeFeedReader: () => ({ downloadPayload }), downloadData: jest.fn() } as never;
 
     await expect(readItemState(bee, OWNER, ITEM, STATE_OWNER)).rejects.toBeInstanceOf(
       NoStateFeedError,
     );
+  });
+
+  it('rethrows a transient feed error instead of reporting "no state feed"', async () => {
+    const transient = Object.assign(new Error('gateway timeout'), { status: 504 });
+    const downloadPayload = jest.fn().mockRejectedValue(transient);
+    const bee = { makeFeedReader: () => ({ downloadPayload }), downloadData: jest.fn() } as never;
+
+    await expect(readItemState(bee, OWNER, ITEM, STATE_OWNER)).rejects.toBe(transient);
   });
 });

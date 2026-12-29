@@ -1,4 +1,4 @@
-export { createERC8004Client } from './client';
+export { createERC8004Client, createERC8004ClientFromProvider } from './client';
 export type { ERC8004Client } from './client';
 
 export {

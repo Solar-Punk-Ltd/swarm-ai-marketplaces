@@ -33,8 +33,8 @@ export interface EnvelopeDeps {
     clientAddress: string;
     proofOfPayment: ProofOfPayment;
   }): Promise<PoPResult>;
+  /** The payer's live review citing the purchase, under any agent (shared splitters). */
   findAnchoredPurchase(params: {
-    agentId: bigint;
     clientAddress: string;
     txHash: string;
     fromBlock: number;
@@ -122,9 +122,9 @@ export async function issueEnvelopes(deps: EnvelopeDeps, body: unknown): Promise
     });
   }
 
-  // One review per purchase; a revoked review frees it again (edits).
+  // One review per purchase, across every agent sharing the splitter; a revoked review frees it
+  // again (edits).
   const anchored = await deps.findAnchoredPurchase({
-    agentId: request.agentId,
     clientAddress: requester,
     txHash: request.proofOfPayment.txHash,
     fromBlock: pop.settlementBlock,

@@ -39,6 +39,7 @@ describe('loadConfig', () => {
     expect(cfg.chainId).toBe(84532);
     expect(cfg.facilitatorUrl).toBe('https://x402.org/facilitator');
     expect(cfg.dbPath).toBe('./data/store.db');
+    expect(cfg.actGrantRetry).toEqual({ attempts: 5, baseDelayMs: 500, maxDelayMs: 8_000 });
     // Derived from ITEM_STATE_FEED_PK (Hardhat account #1).
     expect(cfg.itemStateFeedOwner).toBe('0x70997970c51812dc3a010c7d01b50e0d17dc79c8');
   });

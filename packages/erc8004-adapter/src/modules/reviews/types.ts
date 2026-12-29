@@ -1,4 +1,5 @@
 import type { Eip712Domain, PurchaseIntentMessage } from '@solarpunk/swarm-catalog';
+import type { NewFeedbackEvent } from '../../types';
 
 /** The EIP-712 PurchaseIntent exactly as the buyer signed it at purchase time. */
 export interface PurchaseIntentProof {
@@ -99,6 +100,22 @@ export type ReviewVerification =
   /** `bytes`: the review file exactly as fetched — its keccak256 is the on-chain feedbackHash. */
   | { valid: true; review: ReviewDocument; reference: string; bytes: Uint8Array }
   | { valid: false; reason: ReviewFailureReason; detail?: string };
+
+/**
+ * One on-chain feedback entry with its resolved content and verdicts. `counted` is Rule C: the
+ * entry is not revoked, its content verifies against the chain (`content.valid`), and the review's
+ * proof of payment is valid (`pop.valid`). PoP rule 4 (one review per purchase) needs the other
+ * entries citing the same purchase, so it is left to the caller.
+ */
+export interface ReviewRecord {
+  event: NewFeedbackEvent;
+  revoked: boolean;
+  /** Null when not resolved (revoked entries are not fetched). */
+  content: ReviewVerification | null;
+  /** Null when not checked (revoked entry, or content that did not verify). */
+  pop: PoPResult | null;
+  counted: boolean;
+}
 
 export interface FeedCoordinates {
   owner: string; // checksummed 0x address

@@ -25,7 +25,7 @@ import styles from './styles.module.css';
  * "Details", laid out as the decks' ledger: dotted key/value rows.
  */
 export default function SellerRow({ record }: { record: SellerRecord }) {
-  const { balances, history, agentLinks, reputations } = useMarketplace();
+  const { balances, history, agentLinks, reputations, batchSweep } = useMarketplace();
   const [open, setOpen] = useState(false);
 
   // Filtered from the single global sweep — a row must never fetch its own logs.
@@ -42,13 +42,15 @@ export default function SellerRow({ record }: { record: SellerRecord }) {
   const repEntry =
     link?.status === 'verified' ? reputations.get(link.agentId.toString()) : undefined;
   const reputation = repEntry?.state === 'ok' ? repEntry.reputation : undefined;
+  // A clone the last batch passed over must not look like one it never touched.
+  const skippedByBatch = batchSweep.skipped.has(record.splitter.toLowerCase());
 
   // ERC-20 only. RevenueSplitter has no receive(), so a clone's ETH balance is structurally zero
   // and rendering it here would read as a bug.
   const tokens = erc20Currencies(config.currencies);
 
   return (
-    <div className={styles.sellerCard}>
+    <div className={`${styles.sellerCard} ${skippedByBatch ? styles.sellerCardSkipped : ''}`}>
       <div className={styles.sellerTop}>
         <div className={styles.splitterFacts}>
           {/* The agent's own avatar when its card has one that loads, its stall otherwise —

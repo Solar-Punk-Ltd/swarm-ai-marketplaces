@@ -481,12 +481,13 @@ Four things it gets right that a hand-rolled `curl` upload does not:
 - **`indexDocument` and `errorDocument` both point at `index.html`.** That is Swarm's `try_files`,
   and it is what makes a cold GET on `/claim-wallet` resolve instead of 404ing in front of an
   audience.
-- **It prints the subdomain URL, `https://<cid>.bzz.link/`,** which is the only shareable shape:
-  the path form (`<gateway>/bzz/<ref>/`) serves from a sub-path while the built `index.html`
-  references `/assets/…` absolutely, so the bundle 404s before the router even loads. Setting
-  `base` to the reference instead is circular — changing `base` changes the content, which changes
-  the reference. The subdomain takes the **CID**, not the hex reference, because a DNS label caps
-  at 63 characters and a hex reference is 64; `Reference.toCid('manifest')` converts.
+- **It prints both the subdomain URL, `https://<cid>.bzz.link/`, and the path form
+  (`<gateway>/bzz/<ref>/`).** Both work: `vite.config.ts` builds with `base: './'` (relative asset
+  URLs), and an inline script in `index.html` sets `<base href>` at load, so the bundle resolves
+  under the `/bzz/<ref>/` sub-path as well as at a root. Baking the reference into `base` instead
+  would be circular — changing `base` changes the content, which changes the reference. The
+  subdomain takes the **CID**, not the hex reference, because a DNS label caps at 63 characters and
+  a hex reference is 64; `Reference.toCid('manifest')` converts.
 
   **The Foundation's public gateways allowlist raw hashes, and they share one list.** A fresh
   deploy shows "This hash is not yet approved for retrieval" until it is cleared through their
@@ -676,14 +677,16 @@ addresses.
 
 So the load order is inverted from the obvious one:
 
-1. `splitterCount(client, factory)` → `splittersSlice(client, factory, 0n, MAX_UINT256)` → clone addresses
-2. `splitterTerms(client, splitter)` per clone → `{ seller, treasury, taxBps }`
+1. `splittersSlice(client, factory, 0n, MAX_UINT256)` → clone addresses (in parallel with
+   `factoryConfig`; there is no separate `splitterCount` call)
+2. `splitterTermsMany(client, splitters)` → `{ seller, treasury, taxBps }` per clone, aggregated
+   into one Multicall3 read rather than `splitterTerms` per clone
 
-That gives you the `(seller, splitter, taxBps)` triple in one pass. **Do not then call
+That gives you the `(seller, splitter, taxBps)` triple in one pass (`loadRegistry` in `lib/reads.ts`). **Do not then call
 `splitterOf(seller)`** — it is a redundant round trip that returns the clone you already have.
 
 `splittersSlice` clamps `limit` on-chain, so `MAX_UINT256` means "to the end" and is safe. It
-reverts when `offset > length`, so do not paginate past `splitterCount`. Paginate for real once the
+reverts when `offset > length`, so read `splitterCount` before paginating past offset 0. Paginate for real once the
 registry outgrows a single response; there is no need before that.
 
 `SplitterCreated` (both args indexed) is available if incremental/timestamped updates are ever
@@ -886,10 +889,16 @@ ones actually holding a balance and would rather not pay to walk idle clones."
    propagated (`SplitterFactory.sol:162-167`), so a batch can half-succeed. `writeContract` returns
    only a tx hash — the `(swept, skipped)` return values are not reachable that way. Get the counts
    by `simulateContract` before sending, or by counting `DistributeSkipped` logs in the receipt.
-   Report "swept N, skipped M" and mark the skipped rows.
+   Report "swept N, skipped M" and mark the skipped rows. The rows are named by the logs'
+   `splitter` arg; the event carries no reason (the clone's `distribute` reverted, or the address
+   has no code), so a skipped row says which token was skipped and leaves the reason to its own
+   Distribute. The flag stays until the next batch or until that row's own Distribute confirms.
 5. The tx state machine (`idle → awaiting signature → pending → confirmed | failed`) is the same one
    the per-seller button uses, but the batch drives **every** affected row into the pending state
-   at once, not just one.
+   at once, not just one: the funded set, or every clone on the `distributeAll` fallback, from
+   broadcast until the refresh after the receipt (not while the wallet asks for a signature).
+   The per-row state is `batchSweep` on `MarketplaceContext`, since the treasury button starts the
+   batch and the seller rows show it.
 6. On confirmation, force an immediate refresh, as with the per-seller path.
 7. Gas ceiling: the on-chain loop is one external call per clone with no bound. The batch must
    paginate once the registry is large enough to approach the block gas limit — not a concern at
@@ -928,23 +937,26 @@ splitter row filters on it (native entries are dropped entirely).
 All are Vite build-time vars and **must** carry the `VITE_` prefix — Vite exposes nothing else to
 the browser. All values here are public; there is no secret in this package.
 
-| Variable                            | Required | Default                    | Purpose                                                                        |
-| ----------------------------------- | -------- | -------------------------- | ------------------------------------------------------------------------------ |
-| `VITE_TREASURY_ADDRESS`             | no       | factory `treasury()`       | Treasury shown in the Treasury section; override only to watch another address |
-| `VITE_SPLITTER_FACTORY_ADDRESS`     | yes      | —                          | `SplitterFactory` to enumerate                                                 |
-| `VITE_CHAIN_ID`                     | no       | `84532`                    | Base Sepolia. Selects the viem chain and the currency config                   |
-| `VITE_RPC_URL`                      | no       | `https://sepolia.base.org` | **Required in practice** — the public node rate-limits                         |
-| `VITE_REFRESH_INTERVAL_MS`          | no       | `5000`                     | Balance poll interval                                                          |
-| `VITE_IDENTITY_REGISTRY_ADDRESS`    | no       | known per chain            | ERC-8004 registry, for labelling rows with their agent                         |
-| `VITE_IDENTITY_REGISTRY_FROM_BLOCK` | no       | registry deploy block      | Start of the `agent_splitter` log sweep                                        |
-| `VITE_LOG_CHUNK_BLOCKS`             | no       | `500000`                   | Blocks per `eth_getLogs` call; lower it if the index is partial                |
-| `VITE_SHOW_DEMO_FLOW`               | no       | `false`                    | Enables `/claim-wallet` (alias `/devcon`). `"true"`/`"false"` only             |
-| `VITE_DEMO_FLOW_BASE_URL`           | no       | `window.location.origin`   | Base URL the demo QR encodes; only read when the flag is on                    |
-| `VITE_DEVCON_API_URL`               | no       | —                          | `agent-orchestration-api` base URL for `/claim-wallet`                         |
+| Variable                            | Required | Default                                   | Purpose                                                                                                          |
+| ----------------------------------- | -------- | ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `VITE_TREASURY_ADDRESS`             | no       | factory `treasury()`                      | Treasury shown in the Treasury section; override only to watch another address                                   |
+| `VITE_SPLITTER_FACTORY_ADDRESS`     | yes      | —                                         | `SplitterFactory` to enumerate                                                                                   |
+| `VITE_CHAIN_ID`                     | no       | `84532`                                   | Base Sepolia. Selects the viem chain and the currency config                                                     |
+| `VITE_RPC_URL`                      | no       | `https://base-sepolia-rpc.publicnode.com` | Recommended — public nodes rate-limit (`sepolia.base.org` caps at 25 calls/s, see `env.ts`)                      |
+| `VITE_REFRESH_INTERVAL_MS`          | no       | `5000`                                    | Balance poll interval                                                                                            |
+| `VITE_IDENTITY_REGISTRY_ADDRESS`    | no       | known per chain                           | ERC-8004 registry, for labelling rows with their agent                                                           |
+| `VITE_IDENTITY_REGISTRY_FROM_BLOCK` | no       | registry deploy block                     | Start of the `agent_splitter` log sweep                                                                          |
+| `VITE_LOG_CHUNK_BLOCKS`             | no       | `500000`                                  | Blocks per `eth_getLogs` call; lower it if the index is partial                                                  |
+| `VITE_SHOW_DEMO_FLOW`               | no       | `false`                                   | Enables `/claim-wallet` (alias `/devcon`). `"true"`/`"false"` only                                               |
+| `VITE_DEMO_FLOW_BASE_URL`           | no       | `window.location.origin`                  | Base URL the demo QR encodes; only read when the flag is on                                                      |
+| `VITE_DEVCON_API_URL`               | no       | —                                         | `agent-orchestration-api` base URL for `/claim-wallet`                                                           |
+| `VITE_MARKETPLACE_SERVICE_URL`      | no       | —                                         | `marketplace-service` base URL for seller reputation and reviews; unset hides them. A malformed URL fails config |
+| `VITE_SWARM_GATEWAY_URL`            | no       | `https://api.gateway.ethswarm.org`        | Gateway for Agent Cards, catalogs and catalog links                                                              |
 
-`VITE_RPC_URL` is not in the original spec for this dashboard but is not optional in reality:
-`VITE_CHAIN_ID` selects a chain, it does not provide a transport. Mirror the wording of
-`erc8004-dashboard/.env.example`, which already documents the rate-limit failure mode.
+`VITE_RPC_URL` is not in the original spec for this dashboard: `VITE_CHAIN_ID` selects a chain, it
+does not provide a transport. The default moved from `https://sepolia.base.org` to publicnode
+because the former's per-call cap made every refresh tick lose calls; set a keyed endpoint for
+anything beyond a demo.
 
 Validate all of it once at startup in `src/config/env.ts` and fail loudly with a readable message.
 A dashboard that renders empty because `VITE_SPLITTER_FACTORY_ADDRESS` was unset is worse than one
@@ -1113,7 +1125,9 @@ src/
     reads.ts                — every on-chain read: loadRegistry, readBalances, isFunded
     agents.ts               — splitter -> ERC-8004 agent index, with verification; cards + catalogs
     swarmCache.ts           — how often a Swarm read repeats: 5 min fresh, 3 retries at 10s
-    devcon.ts               — agent-orchestration-api client; the only service of ours
+    devcon.ts               — agent-orchestration-api client
+    deliveredStore.ts       — keeps a delivered claim (voucher key) in this browser across reloads
+    reputation.ts           — marketplace-service indexer client: seller reputation + reviews
     history.ts              — purchases + payouts from chain logs, swept once then read
                               incrementally; the map's edge set
     graph.ts                — the network derivation: deriveGraph, graphSignature, reconcile
@@ -1157,6 +1171,9 @@ src/
     AddressLink.tsx         — any 0x value + copy + explorer icon; kind="tx" links a hash to
                               /tx/ rather than /address/. Used by every section
     AgentBadge.tsx          — the seller's ERC-8004 agent, with its verification status
+    CatalogLink.tsx         — link to the seller's Swarm catalog (from the swarm-ai-catalog entry)
+    ReputationBadge.tsx     — `★ 87/100 · 3 reviews` on a verified seller's row
+    SellerReviews.tsx       — the seller details' review ledger (indexer reviews + review files)
     Balance.tsx             — formatUnits + symbol, with a skeleton state
     TxNote.tsx              — renders the tx state machine; shared by both buttons
     DistributeButton.tsx
@@ -1195,17 +1212,30 @@ Copy `erc8004-dashboard/vite.config.ts` and adjust:
     "dev": "vite",
     "build": "tsc && vite build",
     "typecheck": "tsc --noEmit",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "deploy": "pnpm build && node scripts/deploy-swarm.mjs"
   },
   "dependencies": {
     "@solarpunk/contracts": "workspace:*",
+    "qrcode-generator": "^1.4.4",
     "react": "^18.3.0",
     "react-dom": "^18.3.0",
     "react-force-graph-2d": "^1.29.1",
     "viem": "^2.21.0"
+  },
+  "devDependencies": {
+    "@ethersphere/bee-js": "12.0.0",
+    "@types/react": "^18.3.0",
+    "@types/react-dom": "^18.3.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.0",
+    "vite": "^5.4.0"
   }
 }
 ```
+
+`qrcode-generator` renders the claim page's QR codes (`QrCode.tsx`). `@ethersphere/bee-js` is a
+devDependency used only by `scripts/deploy-swarm.mjs` (`pnpm run deploy`), never by the bundle.
 
 `react-force-graph-2d` pulls `force-graph` and `react-kapsule`. Keep `react-kapsule` at **2.6.0 or
 later**: that is the release with the React 18 StrictMode double-mount fix, and below it the canvas

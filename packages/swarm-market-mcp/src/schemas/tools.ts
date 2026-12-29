@@ -97,7 +97,9 @@ export const SwarmMarketToolsSchema = [
       'initializes each per-item state feed. ' +
       "ACT wrapping is NOT done here: upload + ACT-wrap content first (e.g. via swarm-mcp's " +
       'upload_data with act: true, optionally combined with create_grantees / patch_grantees), ' +
-      "then pass the captured actHistoryRef + granteeRef in each item's actSeed.",
+      "then pass the captured actHistoryRef + granteeRef in each new item's actSeed. " +
+      'Re-publishing an item that already has a state feed (edit, version bump) needs no ' +
+      'actSeed: its current ACT refs, advanced by purchases, are carried forward.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -112,7 +114,8 @@ export const SwarmMarketToolsSchema = [
               actSeed: {
                 type: 'object',
                 description:
-                  'ACT refs captured when ACT-wrapping the content (required for every priced item).',
+                  'ACT refs captured when ACT-wrapping the content. Required for a new item (no ' +
+                  'state feed yet); ignored for an item that already has one.',
                 properties: {
                   actHistoryRef: { type: 'string' },
                   granteeRef: { type: 'string' },
@@ -132,7 +135,7 @@ export const SwarmMarketToolsSchema = [
                   "How to interpret sampleData: 'utf8' (default) or 'base64' for binary samples (e.g. PNG thumbnails).",
               },
             },
-            required: ['item', 'actSeed'],
+            required: ['item'],
           },
         },
         catalogMeta: {
@@ -310,6 +313,66 @@ export const SwarmMarketToolsSchema = [
         message: { type: 'string' },
       },
       required: ['catalogRoot', 'feedUpdateTxId', 'stateFeeds'],
+    },
+    execution: {
+      taskSupport: 'forbidden',
+    },
+  },
+  {
+    name: 'set_item_lifecycle',
+    title: 'Set item lifecycle',
+    description:
+      'Change the lifecycle of an item already in the catalog (active → deprecated → retired). ' +
+      'Rewrites its item.jsonld (lifecycle, dateModified, optional swarm-cat:supersededBy), ' +
+      'republishes the catalog Mantaray, pushes the catalog feed update, then pushes a ' +
+      'per-item state-feed update with the new lifecycle, carrying the current ACT refs ' +
+      'forward so existing buyers keep access. Moving back to active clears supersededBy.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        itemId: {
+          type: 'string',
+          description: '64-char hex content reference of an item in the catalog.',
+        },
+        lifecycle: {
+          type: 'string',
+          enum: ['active', 'deprecated', 'retired'],
+          description: 'New lifecycle.',
+        },
+        supersededBy: {
+          type: 'string',
+          description: 'Optional itemId of the replacement item; must be in the catalog.',
+        },
+        postageBatchId: {
+          type: 'string',
+          description: 'Override the upload postage batch; falls back to POSTAGE_BATCH_ID env.',
+        },
+      },
+      required: ['itemId', 'lifecycle'],
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        catalogRoot: { type: 'string', description: 'New Mantaray root reference.' },
+        feedUpdateTxId: { type: 'string', description: 'Catalog feed update reference.' },
+        stateFeeds: {
+          type: 'array',
+          description: 'State-feed update (empty when the item has no state feed).',
+          items: {
+            type: 'object',
+            properties: {
+              itemId: { type: 'string' },
+              reference: { type: 'string' },
+            },
+            required: ['itemId', 'reference'],
+          },
+        },
+        itemId: { type: 'string' },
+        lifecycle: { type: 'string' },
+        supersededBy: { type: 'string' },
+        message: { type: 'string' },
+      },
+      required: ['catalogRoot', 'feedUpdateTxId', 'stateFeeds', 'itemId', 'lifecycle'],
     },
     execution: {
       taskSupport: 'forbidden',
@@ -663,6 +726,22 @@ export const SwarmMarketToolsSchema = [
           description: 'Publisher (grantor) public key needed to decrypt the content.',
         },
         message: { type: 'string' },
+        data: {
+          type: 'string',
+          description:
+            'Fulfillment payload some x402 servers attach to the settle response, passed through verbatim.',
+        },
+        recordedForReview: {
+          type: 'boolean',
+          description:
+            'Whether the purchase (with its signed PurchaseIntent) was saved to the buyer store; ' +
+            'only recorded purchases can be reviewed.',
+        },
+        warning: {
+          type: 'string',
+          description:
+            'Why the purchase was not recorded for review (when recordedForReview is false).',
+        },
       },
       required: ['itemId', 'granteePublicKey'],
     },
@@ -892,13 +971,21 @@ export const SwarmMarketToolsSchema = [
       "A seller's Sybil-resistant reputation: only reviews anchored on-chain and backed by a valid " +
       "Proof-of-Purchase count (one per purchase). Uses the marketplace's indexer when available; " +
       'with verify: true (before paying) or without an indexer it checks the chain itself — census ' +
-      'via the registry, then each review’s feed signature, hash and PoP. Read-only.',
+      'via the registry (plus a scan past the indexer checkpoint), then each review’s feed signature, ' +
+      'hash and PoP. If the marketplace service is unreachable it computes from chain alone ' +
+      '(needs SPLITTER_FACTORY_ADDRESS; weaker checks listed in limitations). Read-only.',
     inputSchema: {
       type: 'object',
       properties: {
         agentId: { type: 'string' },
         verify: { type: 'boolean', description: 'Check the indexer answer against the chain.' },
-        sample: { type: 'number', description: 'Verify at most this many (most recent) reviews.' },
+        sample: {
+          type: 'number',
+          description:
+            'Report on at most this many (most recent) reviews. With an indexer, only these (plus ' +
+            'their reviewers’ earlier reviews) are fully checked; without one every review is ' +
+            'checked for the score and this only trims reviews. Never changes the score.',
+        },
         fromBlock: {
           type: 'number',
           description:
@@ -921,7 +1008,24 @@ export const SwarmMarketToolsSchema = [
         source: { type: 'string', enum: ['indexer', 'chain'] },
         scannedFromBlock: { type: 'number' },
         unscanned: { type: 'number' },
-        verification: { type: 'object' },
+        limitations: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Chain-only fallback: checks weaker than with the marketplace config.',
+        },
+        verification: {
+          type: 'object',
+          properties: {
+            censusComplete: { type: 'boolean' },
+            checked: { type: 'number' },
+            invalid: { type: 'array', items: { type: 'object' } },
+            newerEvents: {
+              type: 'number',
+              description: 'NewFeedback/FeedbackRevoked after checkpoint.block (indexer behind).',
+            },
+            upToDate: { type: 'boolean' },
+          },
+        },
         reviews: { type: 'array', items: { type: 'object' } },
       },
       required: ['agentId', 'count', 'popValidCount', 'source'],

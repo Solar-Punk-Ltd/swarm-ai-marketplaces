@@ -8,8 +8,10 @@ export type CatalogItemInput = Omit<CatalogItem, 'payment'> & { payment: Payment
 export interface BuildCatalogItem {
   // Mirrors swarm-catalog's CatalogItem (id MUST equal storage.reference; payment MUST be non-empty).
   item: CatalogItemInput;
-  // REQUIRED for every priced item: the ACT refs the caller captured when ACT-wrapping the content.
-  actSeed: { actHistoryRef: string; granteeRef: string };
+  // The ACT refs the caller captured when ACT-wrapping the content. Required for a new item (no
+  // state feed yet). Optional — and ignored — for an item that already has a state feed: its
+  // current refs (advanced by purchases) are carried forward, so re-publishing never revokes buyers.
+  actSeed?: { actHistoryRef: string; granteeRef: string };
   // Optional sample bytes → builder.stageSampleData(itemId, ...). Interpreted per
   // sampleEncoding: 'utf8' (default) uses the string as-is; 'base64' decodes to raw
   // bytes first (required for binary samples like PNG thumbnails).

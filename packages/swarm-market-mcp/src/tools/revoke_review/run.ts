@@ -12,6 +12,8 @@ export interface RevokeReviewDeps {
   store: BuyerStore;
   buyer: string;
   getFeedback(agentId: bigint, client: string, feedbackIndex: bigint): Promise<FeedbackResult>;
+  // Other wallets that have an entry with this index for the agent (indexes are per client).
+  otherReviewers(agentId: bigint, feedbackIndex: bigint): Promise<string[]>;
   revokeFeedback(agentId: bigint, feedbackIndex: bigint): Promise<string>;
 }
 
@@ -21,11 +23,20 @@ export async function runRevokeReview(
 ): Promise<RevokeReviewResult> {
   const { agentId, feedbackIndex, txHash } = resolveTarget(args, deps.store);
 
-  // Read as the buyer: entries are keyed by client, so another wallet's review is simply absent.
+  // Read as the buyer: entries are keyed by client, so another wallet's review is absent here.
+  // revokeFeedback only revokes the sender's own entry, so name who does own one with this index.
   let feedback: FeedbackResult;
   try {
     feedback = await deps.getFeedback(agentId, deps.buyer, feedbackIndex);
   } catch {
+    const owners = await deps.otherReviewers(agentId, feedbackIndex).catch(() => []);
+    if (owners.length) {
+      throw new ReviewToolError(
+        'not_review_owner',
+        `Feedback #${feedbackIndex} for agent ${agentId} was given by ${owners.join(', ')}, not by the buyer wallet ${deps.buyer}; only its author can revoke it.`,
+        { owners },
+      );
+    }
     throw new ReviewToolError(
       'review_not_found',
       `No feedback #${feedbackIndex} from ${deps.buyer} for agent ${agentId}.`,

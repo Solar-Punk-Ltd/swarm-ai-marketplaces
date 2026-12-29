@@ -1,5 +1,5 @@
 import { Bee, PrivateKey } from '@ethersphere/bee-js';
-import { stateFeedTopic } from './feeds';
+import { isFeedNotFound, stateFeedTopic } from './feeds';
 import type { CatalogItemState } from './types';
 
 type FeedSigner = PrivateKey | Uint8Array | string;
@@ -13,6 +13,8 @@ export class NoStateFeedError extends Error {
 
 // Read the current CatalogItemState from a per-item state feed.
 // Throws NoStateFeedError if the feed has never been initialized (item not yet published).
+// Any other failure (transient Bee error, unreadable state blob) is rethrown unchanged, so callers
+// never mistake an unreachable feed for an empty one.
 //
 // The topic is bound to `catalogFeedOwner` (the cold catalog key), but the feed itself is
 // owned by the hot state-feed signer — so the reader must address `stateFeedOwner`, the EOA
@@ -29,8 +31,9 @@ export async function readItemState(
   try {
     const result = await reader.downloadPayload();
     stateRef = result.payload.toUtf8();
-  } catch {
-    throw new NoStateFeedError(itemId);
+  } catch (err) {
+    if (isFeedNotFound(err)) throw new NoStateFeedError(itemId);
+    throw err;
   }
   const stateData = await bee.downloadData(stateRef);
   return JSON.parse(stateData.toUtf8()) as CatalogItemState;

@@ -17,7 +17,7 @@ Read before implementing:
 
 ## Current state
 
-`src/` has stubs: `buyer.ts`, `catalogue.ts`, `index.ts`, `types.ts`. These predate the Mantaray-based spec and need to be replaced or significantly refactored.
+Implemented against the Mantaray-based spec: `src/reader.ts` (catalog reader, §13), `src/buyer.ts` (purchase flow) and `src/index.ts` (Express server + static UI in `public/`).
 
 ## Responsibilities
 
@@ -31,8 +31,8 @@ Implements the reader flow from §13:
 // Resolve catalog feed → Mantaray root → enumerate items
 listItems(catalogFeedOwner: string, bee: Bee): Promise<CatalogItemSummary[]>
 
-// Fetch full item.jsonld for a single item
-getItem(catalogFeedOwner: string, itemId: string, bee: Bee): Promise<CatalogItem>
+// Fetch full item.jsonld for a single item (raw JSON-LD document, rendered verbatim)
+getItem(catalogFeedOwner: string, itemId: string, bee: Bee): Promise<Record<string, unknown>>
 
 // Fetch sample content references for an item (used by UI to know what to request)
 // Returns Mantaray paths only — does NOT include encodingFormat.
@@ -40,7 +40,7 @@ getItem(catalogFeedOwner: string, itemId: string, bee: Bee): Promise<CatalogItem
 getSamplePaths(catalogFeedOwner: string, itemId: string, bee: Bee): Promise<string[]>
 ```
 
-`CatalogItemSummary` is a lightweight type for list view — populated from inline Mantaray fork metadata (§5.5) when available. If inline metadata is absent or incomplete, fall back to fetching `item.jsonld`. When both exist and conflict, `item.jsonld` is authoritative — MUST prefer it (§5.5: _"A consumer noticing a mismatch between inline metadata and `item.jsonld` MUST prefer `item.jsonld`"_).
+`CatalogItemSummary` is a lightweight type for list view — populated from inline Mantaray fork metadata (§5.5) when available (`parseInlineMetadata` from `swarm-catalog` on the `item.jsonld` fork; `source: "inline"`, no `description`, `payment` holds only `amount` + `asset`). If inline metadata is absent or incomplete, fall back to fetching `item.jsonld`. When both exist and conflict, `item.jsonld` is authoritative — MUST prefer it (§5.5: _"A consumer noticing a mismatch between inline metadata and `item.jsonld` MUST prefer `item.jsonld`"_).
 
 Catalog feed resolution:
 
@@ -78,10 +78,13 @@ Nine-step flow (consumer side of §10.1 and §11.4). Both signatures share the s
 Express server exposing endpoints for the browser UI:
 
 ```
+GET  /api/config                        — default feed owner / publisher URL for the UI
+GET  /api/catalog/:owner/meta           — collection metadata from catalog.jsonld (reader.readCatalogMeta; 404 when absent)
 GET  /api/catalog/:owner/items          — list view (calls reader.listItems)
 GET  /api/catalog/:owner/items/:itemId  — detail view (calls reader.getItem)
 GET  /api/catalog/:owner/items/:itemId/sample  — sample content proxy (see below)
 POST /api/purchase                      — triggers purchase flow
+POST /api/content                       — download purchased ACT content ({ reference, actPublisher, actHistoryRef })
 ```
 
 **Sample proxy** (`GET /api/catalog/:owner/items/:itemId/sample`) implements §13.3:
@@ -129,10 +132,8 @@ Do NOT implement:
 }
 ```
 
-**Note:** `@x402/fetch` is NOT used for the purchase flow and should be removed from `package.json`. The purchase flow is implemented manually in `buyer.ts` using:
+The purchase flow does not use `@x402/fetch` (removed from `package.json`); it is implemented manually in `buyer.ts` using:
 
 - **`viem`** (`signTypedData`) — EIP-712 signing for `PurchaseIntent` and ERC-3009 `transferWithAuthorization`
 - **native `fetch`** — the two-phase POST (phase 1 without `X-Payment`, phase 2 with it) needs no library
 - **`@solarpunk/swarm-catalog`** — `PURCHASE_INTENT_TYPES`, `PurchasePayload`, `PurchaseIntentMessage` types
-
-The existing `buyer.ts` stub uses `@x402/fetch` — that is Hackweek code being replaced entirely.

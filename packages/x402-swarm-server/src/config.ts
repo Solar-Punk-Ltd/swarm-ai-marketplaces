@@ -23,6 +23,10 @@ export interface ServerConfig {
   // State-feed write retry (§14.1: the publisher MUST retry until the on-Swarm record converges).
   // Bounded in-memory exponential backoff; durable retry across restarts is out of prototype scope.
   stateFeedRetry: { attempts: number; baseDelayMs: number; maxDelayMs: number };
+  // ACT grant retry (§11.5: once /settle succeeds the publisher MUST issue the grant). Runs while
+  // the consumer waits, inside the per-item grant lock, so the budget is short; after it the
+  // consumer gets `act_grant_failed` (the purchase record already exists).
+  actGrantRetry: { attempts: number; baseDelayMs: number; maxDelayMs: number };
 }
 
 function required(name: string): string {
@@ -63,6 +67,11 @@ export function loadConfig(): ServerConfig {
       attempts: Number(process.env.STATE_FEED_RETRY_ATTEMPTS ?? 8),
       baseDelayMs: Number(process.env.STATE_FEED_RETRY_BASE_MS ?? 500),
       maxDelayMs: Number(process.env.STATE_FEED_RETRY_MAX_MS ?? 30_000),
+    },
+    actGrantRetry: {
+      attempts: Number(process.env.ACT_GRANT_RETRY_ATTEMPTS ?? 5),
+      baseDelayMs: Number(process.env.ACT_GRANT_RETRY_BASE_MS ?? 500),
+      maxDelayMs: Number(process.env.ACT_GRANT_RETRY_MAX_MS ?? 8_000),
     },
   };
 }

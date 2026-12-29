@@ -1,5 +1,16 @@
+// The facilitator reads the token's EIP-712 name/version on-chain; stub the RPC so the tests stay
+// offline and `fetch` below only sees facilitator calls.
+const readContract = jest.fn(async ({ functionName }: { functionName: string }) =>
+  functionName === 'name' ? 'USDC' : '2',
+);
+jest.mock('viem', () => ({
+  ...jest.requireActual('viem'),
+  createPublicClient: () => ({ readContract }),
+}));
+
 import {
   FacilitatorClient,
+  FacilitatorPool,
   assetAddressFromCaip19,
   type MatchedPayment,
 } from '../src/facilitator.js';
@@ -77,6 +88,9 @@ describe('FacilitatorClient', () => {
     // Requirements carry the bare token address, not the CAIP-19 string.
     expect(body.paymentRequirements.asset).toBe('0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913');
     expect(body.paymentRequirements.maxAmountRequired).toBe('5000000');
+    // The ERC-3009 domain the facilitator rebuilds comes from the token contract.
+    expect(body.paymentRequirements.extra).toEqual({ name: 'USDC', version: '2' });
+    expect(body.paymentRequirements.network).toBe('base-sepolia');
   });
 
   it('settle hits /settle and returns the parsed result', async () => {
@@ -96,5 +110,15 @@ describe('FacilitatorClient', () => {
     fetchMock.mockResolvedValue({ ok: false, status: 500, text: async () => 'upstream down' });
     const client = new FacilitatorClient('https://fac.example');
     await expect(client.verify(envelope(), MATCHED, RESOURCE)).rejects.toThrow(/returned 500/);
+  });
+});
+
+describe('FacilitatorPool', () => {
+  it('creates one client per URL and reuses it', () => {
+    const pool = new FacilitatorPool();
+    const a = pool.get('https://a.example');
+    expect(pool.get('https://a.example')).toBe(a);
+    expect(pool.get('https://b.example')).not.toBe(a);
+    expect(a).toBeInstanceOf(FacilitatorClient);
   });
 });

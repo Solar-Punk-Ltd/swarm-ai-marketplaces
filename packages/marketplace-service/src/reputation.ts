@@ -44,15 +44,20 @@ export interface SellerReviews {
 
 /**
  * Rule C at read time: a review counts if it is anchored, not revoked, and verified; one per
- * purchase — the earliest such review from the payer (verifyPoP already pinned client = payer).
- * Computing it here, not at ingest, lets a revocation free its purchase for a later review.
+ * purchase — the earliest such review from the payer (verifyPoP already pinned client = payer),
+ * across every seller, since agents of one seller share a splitter. Computing it here, not at
+ * ingest, lets a revocation free its purchase for a later review.
  */
-function countedReviews(live: IndexedReview[]): IndexedReview[] {
-  const claimed = new Set<string>();
+function countedReviews(store: IndexStore, live: IndexedReview[]): IndexedReview[] {
   return live.filter((r) => {
-    if (r.status !== 'valid' || !r.purchaseTx || claimed.has(r.purchaseTx)) return false;
-    claimed.add(r.purchaseTx);
-    return true;
+    if (r.status !== 'valid' || !r.purchaseTx) return false;
+    const claim = store.purchaseClaim(r.purchaseTx);
+    return (
+      claim !== null &&
+      claim.agentId === r.agentId &&
+      claim.clientAddress === r.clientAddress &&
+      claim.feedbackIndex === r.feedbackIndex
+    );
   });
 }
 
@@ -73,7 +78,7 @@ export function sellerReputation(
 ): SellerReputation {
   const checkpoint = requireCheckpoint(store);
   const live = store.reviewsFor(agentId).filter((r) => !r.revoked);
-  const winners = countedReviews(live);
+  const winners = countedReviews(store, live);
 
   const values = winners.map(scaled);
   const newest = Math.max(0, ...winners.map((r) => r.blockTime ?? 0));
@@ -105,7 +110,7 @@ export function sellerReviews(
 ): SellerReviews {
   const checkpoint = requireCheckpoint(store);
   const live = store.reviewsFor(agentId).filter((r) => !r.revoked);
-  const counted = new Set(countedReviews(live));
+  const counted = new Set(countedReviews(store, live));
 
   const reviews = live.map((r): SellerReview => {
     const status = counted.has(r) ? 'counted' : r.status === 'pending' ? 'pending' : 'not_counted';
@@ -179,7 +184,7 @@ export function reviewFile(
   agentId: string,
   clientAddress: string,
   feedbackIndex: string,
-): string | null {
+): Buffer | null {
   const client = clientAddress.toLowerCase();
   const review = store
     .reviewsFor(agentId)
@@ -205,7 +210,8 @@ export function reviewFileHandler(store: IndexStore): RequestHandler {
           'No verified review file for this seller under that key',
         );
       }
-      // send(), not json(): re-serializing would change the bytes the hash commits to.
+      // The stored bytes as a Buffer: re-serializing or re-encoding would change what the hash
+      // commits to.
       res.type('application/json').send(file);
     } catch (err) {
       sendError(res, err);

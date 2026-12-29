@@ -57,7 +57,7 @@ export interface SplitterConfig {
 export interface ReviewConfig {
   // Local SQLite store of purchases (incl. the signed PurchaseIntent) and their review state.
   buyerDbPath: string;
-  // The marketplace's backend: GET /v1/reviews/config, envelopes, (later) the indexer.
+  // The marketplace's backend: GET /v1/reviews/config, envelopes, the reputation indexer.
   marketplaceServiceUrl?: string;
   // Archive node for PoP checks that read past state; falls back to chain.rpcUrl.
   archiveRpcUrl?: string;

@@ -40,8 +40,9 @@ jest.mock('@ethersphere/bee-js', () => {
 
 import { MantarayNode } from '@ethersphere/bee-js';
 import { SwarmCatalogBuilder } from '../src/builder';
+import { CATALOG_FEED_TOPIC, stateFeedTopic } from '../src/feeds';
 import { itemManifestPath, itemSamplePath } from '../src/paths';
-import type { CatalogItem } from '../src/types';
+import type { CatalogItem, CatalogItemState } from '../src/types';
 
 const SIGNER = '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d';
 // Distinct key for the hot (state feed) signer — the builder enforces the two differ.
@@ -51,6 +52,8 @@ const REF = 'a'.repeat(64);
 const REF2 = 'b'.repeat(64);
 const PREV_ROOT = '9'.repeat(64);
 const CATALOG_ROOT = '1'.repeat(64);
+// Catalog feed owner as the mocked PrivateKey derives it from SIGNER (last 20 bytes of the key).
+const CATALOG_OWNER = '0x' + SIGNER.slice(-40);
 
 function pricedItem(): CatalogItem {
   return {
@@ -74,33 +77,101 @@ function secondPricedItem(): CatalogItem {
   return { ...pricedItem(), id: REF2, name: 'Priced 2', storage: { reference: REF2 } };
 }
 
+// State of a live item whose ACT refs have been advanced by purchases since its first publish.
+function liveState(): CatalogItemState {
+  return {
+    itemId: REF,
+    actHistoryRef: '33'.repeat(32),
+    granteeRef: '44'.repeat(32),
+    lifecycle: 'active',
+    version: '1.0.0',
+    catalogRootAtUpdate: PREV_ROOT,
+    dateModified: '2026-06-10T00:00:00.000Z',
+  };
+}
+
 interface FakeBeeOpts {
   // When set, the catalog feed read resolves this bare root ⇒ copy-on-write path.
   priorRoot?: string;
+  // When set, the catalog feed read rejects with this error instead of a 404.
+  catalogReadError?: unknown;
+  // Existing per-item state feeds, keyed by itemId. Items not listed have no state feed (404).
+  states?: Record<string, CatalogItemState>;
+  // When set, every state feed read rejects with this error.
+  stateReadError?: unknown;
   // Bytes returned by bee.downloadData (used by the in-place lifecycle update path).
   downloadData?: jest.Mock;
 }
 
+// What bee-js 12 throws when a feed has no update yet (BeeResponseError, HTTP 404).
+function notFound(): Error {
+  return Object.assign(new Error('Request failed with status code 404'), { status: 404 });
+}
+
+const STATE_REF_PREFIX = 'state:';
+
 function fakeBee(opts: FakeBeeOpts = {}) {
   const uploadPayload = jest.fn().mockResolvedValue({ reference: { toString: () => 'feedtx' } });
   const uploadData = jest.fn().mockResolvedValue({ reference: { toString: () => 'blobref' } });
-  // No priorRoot ⇒ catalog feed read fails ⇒ builder starts from a fresh Mantaray (no unmarshal).
-  const downloadPayload =
+  // No priorRoot ⇒ catalog feed read 404s ⇒ builder starts from a fresh Mantaray (no unmarshal).
+  const catalogDownload = jest.fn(() =>
     opts.priorRoot != null
-      ? jest.fn().mockResolvedValue({ payload: { toUtf8: () => opts.priorRoot } })
-      : jest.fn().mockRejectedValue(new Error('no prior catalog'));
-  const downloadData = opts.downloadData ?? jest.fn();
+      ? Promise.resolve({ payload: { toUtf8: () => opts.priorRoot } })
+      : Promise.reject(opts.catalogReadError ?? notFound()),
+  );
+  // State feeds are routed by topic: the feed payload names the state blob, which downloadData
+  // then resolves from opts.states.
+  const stateTopics = new Map(
+    Object.keys(opts.states ?? {}).map((itemId) => [stateFeedTopic(CATALOG_OWNER, itemId), itemId]),
+  );
+  const makeFeedReader = jest.fn((topic: string) => ({
+    downloadPayload:
+      topic === CATALOG_FEED_TOPIC
+        ? catalogDownload
+        : jest.fn(() => {
+            if (opts.stateReadError) return Promise.reject(opts.stateReadError);
+            const itemId = stateTopics.get(topic);
+            if (!itemId) return Promise.reject(notFound());
+            return Promise.resolve({ payload: { toUtf8: () => STATE_REF_PREFIX + itemId } });
+          }),
+  }));
+  const itemDownload = opts.downloadData ?? jest.fn();
+  const downloadData = jest.fn((ref: unknown) => {
+    if (typeof ref === 'string' && ref.startsWith(STATE_REF_PREFIX)) {
+      const state = opts.states?.[ref.slice(STATE_REF_PREFIX.length)];
+      return Promise.resolve({ toUtf8: () => JSON.stringify(state) });
+    }
+    return itemDownload(ref);
+  });
   return {
     bee: {
       uploadData,
       downloadData,
       makeFeedWriter: jest.fn().mockReturnValue({ uploadPayload }),
-      makeFeedReader: jest.fn().mockReturnValue({ downloadPayload }),
+      makeFeedReader,
     } as never,
     uploadData,
     uploadPayload,
     downloadData,
+    itemDownload,
   };
+}
+
+// The state JSON blobs the builder uploaded (writeItemState stringifies without indentation).
+function uploadedStates(uploadData: jest.Mock): CatalogItemState[] {
+  const states: CatalogItemState[] = [];
+  for (const call of uploadData.mock.calls) {
+    const payload = call[1];
+    if (typeof payload !== 'string') continue;
+    try {
+      const parsed = JSON.parse(payload) as Record<string, unknown>;
+      if (typeof parsed.actHistoryRef === 'string')
+        states.push(parsed as unknown as CatalogItemState);
+    } catch {
+      // not JSON (e.g. sample bytes) — skip
+    }
+  }
+  return states;
 }
 
 // A mock Mantaray instance returned by MantarayNode.unmarshal in copy-on-write tests,
@@ -125,6 +196,14 @@ function makeManifest() {
     loadRecursively: jest.fn().mockResolvedValue(undefined),
     saveRecursively: jest.fn().mockResolvedValue({ reference: { toString: () => CATALOG_ROOT } }),
   };
+}
+
+// The patched item.jsonld re-uploaded by the in-place lifecycle path (fixtures name it "X").
+function uploadedItemDoc(uploadData: jest.Mock): Record<string, unknown> {
+  const payload = uploadData.mock.calls
+    .map((call) => call[1] as unknown)
+    .find((p): p is string => typeof p === 'string' && p.includes('"name": "X"'));
+  return JSON.parse(payload ?? '{}') as Record<string, unknown>;
 }
 
 // Find the uploadData payload that parsed to the collection-level catalog.jsonld doc.
@@ -219,12 +298,52 @@ describe('publish — copy-on-write from a prior catalog', () => {
 
     expect(MantarayNode.unmarshal as unknown as jest.Mock).toHaveBeenCalledWith(bee, PREV_ROOT);
     expect(manifest.loadRecursively).toHaveBeenCalled();
-    // The new item is linked into the *existing* manifest (not a fresh one).
+    // The new item is linked into the *existing* manifest (not a fresh one), with the §5.5
+    // inline list-view metadata on its fork.
     expect(manifest.addFork).toHaveBeenCalledWith(itemManifestPath(REF), 'blobref', {
       'Content-Type': 'application/ld+json',
       Filename: 'item.jsonld',
+      'swarm-cat:name': 'Priced',
+      'swarm-cat:contentType': 'text',
+      'swarm-cat:encodingFormat': 'text/plain',
+      'swarm-cat:priceMinor': '1000000',
+      'swarm-cat:priceAsset': 'x',
+      'swarm-cat:tags': '',
+      'swarm-cat:dateAdded': '2026-06-01T00:00:00.000Z',
+      'swarm-cat:version': '',
+      'swarm-cat:lifecycle': 'active',
     });
     expect(result.catalogRoot).toBe(CATALOG_ROOT);
+  });
+
+  it('rewrites the inline metadata when a live item is republished', async () => {
+    const { bee } = fakeBee({ priorRoot: PREV_ROOT, states: { [REF]: liveState() } });
+    const manifest = makeManifest();
+    manifest.forks.set(itemManifestPath(REF), 'oldref');
+    manifest.find.mockImplementation((path: string) =>
+      manifest.forks.has(path) ? { targetAddress: manifest.forks.get(path) } : undefined,
+    );
+    stubPriorManifest(manifest);
+    const builder = makeBuilder(bee);
+
+    builder.stageItem({
+      ...pricedItem(),
+      name: 'Renamed',
+      version: '2.0.0',
+      tags: ['vision', 'labelled'],
+    });
+    await builder.publish();
+
+    expect(manifest.removeFork).toHaveBeenCalledWith(itemManifestPath(REF));
+    expect(manifest.addFork).toHaveBeenCalledWith(
+      itemManifestPath(REF),
+      'blobref',
+      expect.objectContaining({
+        'swarm-cat:name': 'Renamed',
+        'swarm-cat:version': '2.0.0',
+        'swarm-cat:tags': 'vision,labelled',
+      }),
+    );
   });
 });
 
@@ -253,7 +372,32 @@ describe('publish — mutation paths', () => {
     );
   });
 
-  it('removes an item fork when staged for removal', async () => {
+  it('removes every fork under /items/{id}/ (item.jsonld and samples) when staged for removal', async () => {
+    const { bee } = fakeBee({ priorRoot: PREV_ROOT });
+    const manifest = makeManifest();
+    manifest.forks.set(itemManifestPath(REF), 'refA');
+    manifest.forks.set(itemSamplePath(REF, 'sample/p.txt'), 'sampleA');
+    manifest.forks.set(itemSamplePath(REF, 'sample/thumb.png'), 'thumbA');
+    manifest.forks.set(itemManifestPath(REF2), 'refB');
+    manifest.forks.set(itemSamplePath(REF2, 'sample/p.txt'), 'sampleB');
+    stubPriorManifest(manifest);
+    const builder = makeBuilder(bee);
+
+    builder.stageRemove(REF);
+    await builder.publish();
+
+    expect(manifest.removeFork).toHaveBeenCalledWith(itemManifestPath(REF));
+    expect(manifest.removeFork).toHaveBeenCalledWith(itemSamplePath(REF, 'sample/p.txt'));
+    expect(manifest.removeFork).toHaveBeenCalledWith(itemSamplePath(REF, 'sample/thumb.png'));
+    // The other item and its sample are untouched.
+    expect(Array.from(manifest.forks.keys()).filter((p) => p.startsWith('items/'))).toEqual([
+      itemManifestPath(REF2),
+      itemSamplePath(REF2, 'sample/p.txt'),
+    ]);
+  });
+
+  it('warns and removes nothing for an item that is not in the catalog', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
     const { bee } = fakeBee({ priorRoot: PREV_ROOT });
     const manifest = makeManifest();
     stubPriorManifest(manifest);
@@ -262,10 +406,91 @@ describe('publish — mutation paths', () => {
     builder.stageRemove(REF);
     await builder.publish();
 
-    expect(manifest.removeFork).toHaveBeenCalledWith(itemManifestPath(REF));
+    expect(manifest.removeFork).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining(`unknown item ${REF}`));
+    warn.mockRestore();
   });
 
-  it('updates lifecycle in place for an item already in the catalog', async () => {
+  it('updates lifecycle in place and pushes a state update carrying the ACT refs forward', async () => {
+    const downloadData = jest.fn().mockResolvedValue({
+      toUtf8: () =>
+        JSON.stringify({
+          lifecycle: 'active',
+          name: 'X',
+          dateModified: '2026-06-02T00:00:00.000Z',
+        }),
+    });
+    const { bee, uploadData, uploadPayload } = fakeBee({
+      priorRoot: PREV_ROOT,
+      downloadData,
+      states: { [REF]: liveState() },
+    });
+    const manifest = makeManifest();
+    manifest.find.mockReturnValue({ targetAddress: Uint8Array.from([1, 2, 3]) });
+    stubPriorManifest(manifest);
+    const builder = makeBuilder(bee);
+
+    builder.stageLifecycle(REF, 'deprecated', { supersededBy: REF2 });
+    const result = await builder.publish();
+
+    expect(manifest.find).toHaveBeenCalledWith(itemManifestPath(REF));
+    expect(downloadData).toHaveBeenCalled();
+    // Re-uploaded item.jsonld carries the new lifecycle, supersededBy and a fresh dateModified.
+    const itemDoc = uploadedItemDoc(uploadData);
+    expect(itemDoc.lifecycle).toBe('deprecated');
+    expect(itemDoc['swarm-cat:supersededBy']).toBe(REF2);
+    expect(itemDoc.dateModified).not.toBe('2026-06-02T00:00:00.000Z');
+    // The fork's inline metadata (§5.5) is rebuilt from the patched document.
+    expect(manifest.addFork).toHaveBeenCalledWith(
+      itemManifestPath(REF),
+      'blobref',
+      expect.objectContaining({
+        'Content-Type': 'application/ld+json',
+        Filename: 'item.jsonld',
+        'swarm-cat:name': 'X',
+        'swarm-cat:lifecycle': 'deprecated',
+      }),
+    );
+    // §14.3 step 3: state feed updated with the new lifecycle; ACT refs and version carried forward.
+    expect(uploadedStates(uploadData)).toEqual([
+      {
+        ...liveState(),
+        lifecycle: 'deprecated',
+        catalogRootAtUpdate: CATALOG_ROOT,
+        dateModified: itemDoc.dateModified,
+      },
+    ]);
+    expect(result.stateFeeds).toEqual([{ itemId: REF, reference: 'blobref' }]);
+    expect(uploadPayload).toHaveBeenCalledWith(BATCH, CATALOG_ROOT);
+    expect(uploadPayload).toHaveBeenCalledWith(BATCH, 'blobref');
+  });
+
+  it('clears supersededBy when an item moves back to active', async () => {
+    const downloadData = jest.fn().mockResolvedValue({
+      toUtf8: () =>
+        JSON.stringify({ lifecycle: 'deprecated', name: 'X', 'swarm-cat:supersededBy': REF2 }),
+    });
+    const { bee, uploadData } = fakeBee({
+      priorRoot: PREV_ROOT,
+      downloadData,
+      states: { [REF]: { ...liveState(), lifecycle: 'deprecated' } },
+    });
+    const manifest = makeManifest();
+    manifest.find.mockReturnValue({ targetAddress: Uint8Array.from([1, 2, 3]) });
+    stubPriorManifest(manifest);
+    const builder = makeBuilder(bee);
+
+    builder.stageLifecycle(REF, 'active');
+    await builder.publish();
+
+    const itemDoc = uploadedItemDoc(uploadData);
+    expect(itemDoc.lifecycle).toBe('active');
+    expect(itemDoc).not.toHaveProperty('swarm-cat:supersededBy');
+    expect(uploadedStates(uploadData)[0].lifecycle).toBe('active');
+  });
+
+  it('updates the catalog only (with a warning) when the item has no state feed', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
     const downloadData = jest.fn().mockResolvedValue({
       toUtf8: () => JSON.stringify({ lifecycle: 'active', name: 'X' }),
     });
@@ -275,20 +500,31 @@ describe('publish — mutation paths', () => {
     stubPriorManifest(manifest);
     const builder = makeBuilder(bee);
 
-    builder.stageLifecycle(REF, 'deprecated');
-    await builder.publish();
+    builder.stageLifecycle(REF, 'retired');
+    const result = await builder.publish();
 
-    expect(manifest.find).toHaveBeenCalledWith(itemManifestPath(REF));
-    expect(downloadData).toHaveBeenCalled();
-    // Re-uploaded item.jsonld carries the new lifecycle, and its fork is repointed.
-    expect(uploadData).toHaveBeenCalledWith(
-      BATCH,
-      expect.stringContaining('"lifecycle": "deprecated"'),
-    );
-    expect(manifest.addFork).toHaveBeenCalledWith(itemManifestPath(REF), 'blobref', {
-      'Content-Type': 'application/ld+json',
-      Filename: 'item.jsonld',
+    expect(uploadedItemDoc(uploadData).lifecycle).toBe('retired');
+    expect(uploadedStates(uploadData)).toEqual([]);
+    expect(result.stateFeeds).toEqual([]);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('no state feed'));
+    warn.mockRestore();
+  });
+
+  it('rejects without updating any feed when the item.jsonld download fails', async () => {
+    const downloadData = jest.fn().mockRejectedValue(new Error('bee down'));
+    const { bee, uploadPayload } = fakeBee({
+      priorRoot: PREV_ROOT,
+      downloadData,
+      states: { [REF]: liveState() },
     });
+    const manifest = makeManifest();
+    manifest.find.mockReturnValue({ targetAddress: Uint8Array.from([1, 2, 3]) });
+    stubPriorManifest(manifest);
+    const builder = makeBuilder(bee);
+
+    builder.stageLifecycle(REF, 'deprecated');
+    await expect(builder.publish()).rejects.toThrow('bee down');
+    expect(uploadPayload).not.toHaveBeenCalled();
   });
 
   it('warns and skips a lifecycle change for an unknown item', async () => {
@@ -310,6 +546,129 @@ describe('publish — mutation paths', () => {
       expect.anything(),
     );
     warn.mockRestore();
+  });
+});
+
+describe('publish — existing per-item state', () => {
+  const ORIGINAL_SEED = { actHistoryRef: 'e'.repeat(64), granteeRef: 'c'.repeat(64) };
+
+  it('carries the current ACT refs forward when a live item is re-staged with its original seed', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const { bee, uploadData } = fakeBee({ priorRoot: PREV_ROOT, states: { [REF]: liveState() } });
+    stubPriorManifest(makeManifest());
+    const builder = makeBuilder(bee);
+
+    builder.stageItem({ ...pricedItem(), version: '1.1.0', lifecycle: 'deprecated' });
+    builder.seedActState(REF, ORIGINAL_SEED);
+    await builder.publish();
+
+    const [state] = uploadedStates(uploadData);
+    expect(state.actHistoryRef).toBe(liveState().actHistoryRef);
+    expect(state.granteeRef).toBe(liveState().granteeRef);
+    // Only the catalog-level fields change.
+    expect(state.lifecycle).toBe('deprecated');
+    expect(state.version).toBe('1.1.0');
+    expect(state.catalogRootAtUpdate).toBe(CATALOG_ROOT);
+    expect(state.dateModified).not.toBe(liveState().dateModified);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('Ignoring ACT seed'));
+    warn.mockRestore();
+  });
+
+  it('does not require a seed for an item that already has state', async () => {
+    const { bee, uploadData } = fakeBee({ priorRoot: PREV_ROOT, states: { [REF]: liveState() } });
+    stubPriorManifest(makeManifest());
+    const builder = makeBuilder(bee);
+
+    builder.stageItem(pricedItem());
+    const result = await builder.publish();
+
+    expect(result.stateFeeds).toEqual([{ itemId: REF, reference: 'blobref' }]);
+    expect(uploadedStates(uploadData)[0].actHistoryRef).toBe(liveState().actHistoryRef);
+  });
+
+  it('uses the seed for a new item with no state feed', async () => {
+    const { bee, uploadData } = fakeBee({ priorRoot: PREV_ROOT, states: { [REF]: liveState() } });
+    stubPriorManifest(makeManifest());
+    const builder = makeBuilder(bee);
+
+    builder.stageItem(secondPricedItem());
+    builder.seedActState(REF2, ORIGINAL_SEED);
+    await builder.publish();
+
+    expect(uploadedStates(uploadData)).toEqual([
+      expect.objectContaining({ itemId: REF2, ...ORIGINAL_SEED, lifecycle: 'active' }),
+    ]);
+  });
+
+  it('rejects with nothing written when a state feed read fails transiently', async () => {
+    const transient = Object.assign(new Error('gateway timeout'), { status: 504 });
+    const { bee, uploadData, uploadPayload } = fakeBee({
+      priorRoot: PREV_ROOT,
+      stateReadError: transient,
+    });
+    stubPriorManifest(makeManifest());
+    const builder = makeBuilder(bee);
+
+    builder.stageItem(pricedItem());
+    builder.seedActState(REF, ORIGINAL_SEED);
+    await expect(builder.publish()).rejects.toThrow('gateway timeout');
+    expect(uploadData).not.toHaveBeenCalled();
+    expect(uploadPayload).not.toHaveBeenCalled();
+  });
+});
+
+describe('publish — reading the previous catalog', () => {
+  function seeded() {
+    return { actHistoryRef: 'e'.repeat(64), granteeRef: 'c'.repeat(64) };
+  }
+
+  it('starts a fresh Mantaray when the catalog feed was never published (404)', async () => {
+    const { bee, uploadPayload } = fakeBee();
+    const builder = makeBuilder(bee);
+
+    builder.stageItem(pricedItem());
+    builder.seedActState(REF, seeded());
+    await builder.publish();
+
+    expect(MantarayNode.unmarshal as unknown as jest.Mock).not.toHaveBeenCalled();
+    expect(uploadPayload).toHaveBeenCalledWith(BATCH, CATALOG_ROOT);
+  });
+
+  it('rejects with nothing written on a transient catalog feed read error', async () => {
+    const transient = Object.assign(new Error('socket hang up'), { status: 500 });
+    const { bee, uploadData, uploadPayload } = fakeBee({ catalogReadError: transient });
+    const builder = makeBuilder(bee);
+
+    builder.stageItem(pricedItem());
+    builder.seedActState(REF, seeded());
+    await expect(builder.publish()).rejects.toThrow(/Could not read the current catalog feed/);
+    expect(uploadData).not.toHaveBeenCalled();
+    expect(uploadPayload).not.toHaveBeenCalled();
+  });
+
+  it('rejects with nothing written when the catalog feed payload is not a bare root', async () => {
+    const { bee, uploadData, uploadPayload } = fakeBee({ priorRoot: '{"root":"abc"}' });
+    const builder = makeBuilder(bee);
+
+    builder.stageItem(pricedItem());
+    builder.seedActState(REF, seeded());
+    await expect(builder.publish()).rejects.toThrow(/bare 64-char hex Mantaray root/);
+    expect(uploadData).not.toHaveBeenCalled();
+    expect(uploadPayload).not.toHaveBeenCalled();
+  });
+
+  it('rejects with nothing written when the previous Mantaray cannot be loaded', async () => {
+    const { bee, uploadData, uploadPayload } = fakeBee({ priorRoot: PREV_ROOT });
+    (MantarayNode.unmarshal as unknown as jest.Mock).mockRejectedValueOnce(
+      new Error('chunk timeout'),
+    );
+    const builder = makeBuilder(bee);
+
+    builder.stageItem(pricedItem());
+    builder.seedActState(REF, seeded());
+    await expect(builder.publish()).rejects.toThrow('chunk timeout');
+    expect(uploadData).not.toHaveBeenCalled();
+    expect(uploadPayload).not.toHaveBeenCalled();
   });
 });
 

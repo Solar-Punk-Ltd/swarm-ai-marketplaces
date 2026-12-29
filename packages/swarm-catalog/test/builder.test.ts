@@ -46,6 +46,13 @@ function validItem(overrides: Partial<CatalogItem> = {}): CatalogItem {
   };
 }
 
+// A Bee stub on which every feed read 404s (no catalog, no state feeds) — the state of a
+// never-published item, which is what makes the ACT seed mandatory.
+function noFeedsBee(): unknown {
+  const notFound = Object.assign(new Error('not found'), { status: 404 });
+  return { makeFeedReader: () => ({ downloadPayload: () => Promise.reject(notFound) }) };
+}
+
 let warnSpy: jest.SpyInstance;
 beforeEach(() => {
   warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
@@ -130,6 +137,45 @@ describe('stageItem — validation (§12.3, MUST reject)', () => {
     item.payment[0].facilitator = 'not-a-url';
     expect(() => makeBuilder().stageItem(item)).toThrow(/facilitator is not a valid IRI/);
   });
+
+  it('throws on duplicate tags (§6.3 MUST be unique)', () => {
+    expect(() => makeBuilder().stageItem(validItem({ tags: ['vision', 'vision'] }))).toThrow(
+      /duplicate tag "vision"/,
+    );
+  });
+
+  it('treats tags that differ only in case as duplicates', () => {
+    expect(() => makeBuilder().stageItem(validItem({ tags: ['AI', 'ai'] }))).toThrow(
+      /duplicate tag "ai"/,
+    );
+  });
+});
+
+describe('stageItem — tag normalisation', () => {
+  function stagedTags(builder: SwarmCatalogBuilder): string[] | undefined {
+    return (builder as unknown as { staged: Map<string, CatalogItem> }).staged.get(REF)?.tags;
+  }
+
+  it('lowercases mixed-case tags with a warning, leaving the input untouched', () => {
+    const builder = makeBuilder();
+    const input = validItem({ tags: ['Vision', 'labelled'] });
+    builder.stageItem(input);
+    expect(stagedTags(builder)).toEqual(['vision', 'labelled']);
+    expect(input.tags).toEqual(['Vision', 'labelled']);
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('tags lowercased'));
+  });
+
+  it('keeps lowercase tags as given, without a warning', () => {
+    const builder = makeBuilder();
+    builder.stageItem(validItem({ tags: ['vision'] }));
+    expect(stagedTags(builder)).toEqual(['vision']);
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('warns when a tag contains a comma (the inline tag list is comma-separated)', () => {
+    makeBuilder().stageItem(validItem({ tags: ['a,b'] }));
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('contains a comma'));
+  });
 });
 
 describe('stageItem — warnings (SHOULD warn, do not throw)', () => {
@@ -168,14 +214,28 @@ describe('stageItem — warnings (SHOULD warn, do not throw)', () => {
   });
 });
 
+describe('stageLifecycle — validation', () => {
+  it('throws on an invalid lifecycle value', () => {
+    expect(() => makeBuilder().stageLifecycle(REF, 'archived' as never)).toThrow(
+      /invalid lifecycle/,
+    );
+  });
+
+  it('throws when an item would supersede itself', () => {
+    expect(() => makeBuilder().stageLifecycle(REF, 'deprecated', { supersededBy: REF })).toThrow(
+      /cannot supersede itself/,
+    );
+  });
+});
+
 describe('staging bookkeeping', () => {
   it('stageLifecycle on a staged item is applied (precedence) before a publish guard', async () => {
     // Indirectly: staged map holds the item; lifecycle merge happens in publish().
-    const builder = makeBuilder();
+    const builder = makeBuilder(noFeedsBee());
     builder.stageItem(validItem());
     builder.stageLifecycle(REF, 'deprecated');
-    // No ACT seed for this priced item ⇒ publish must reject with the seed guard,
-    // proving the lifecycle merge ran before any Bee interaction.
+    // No ACT seed and no state feed for this priced item ⇒ publish must reject with the seed
+    // guard, proving the lifecycle merge ran before any upload.
     await expect(builder.publish()).rejects.toThrow(/Missing ACT seed/);
   });
 });
@@ -193,6 +253,33 @@ describe('dryRun', () => {
     expect(manifest.find(itemManifestPath('b'.repeat(64)))).toBeTruthy();
   });
 
+  it('attaches the §5.5 inline metadata to the item.jsonld fork', async () => {
+    const builder = makeBuilder();
+    builder.stageItem(validItem({ tags: ['vision', 'labelled'], version: '1.2.0' }));
+
+    const { manifest } = await builder.dryRun();
+    expect(manifest.find(itemManifestPath(REF))?.metadata).toEqual({
+      'Content-Type': 'application/ld+json',
+      Filename: 'item.jsonld',
+      'swarm-cat:name': 'Valid',
+      'swarm-cat:contentType': 'text',
+      'swarm-cat:encodingFormat': 'text/plain',
+      'swarm-cat:priceMinor': '1000000',
+      'swarm-cat:priceAsset': 'eip155:84532/erc20:0xUSDC',
+      'swarm-cat:tags': 'vision,labelled',
+      'swarm-cat:dateAdded': '2026-06-01T00:00:00.000Z',
+      'swarm-cat:version': '1.2.0',
+      'swarm-cat:lifecycle': 'active',
+    });
+  });
+
+  it('drops every fork under /items/{id}/ for a staged removal', async () => {
+    const builder = makeBuilder();
+    builder.stageRemove(REF);
+    const { manifest } = await builder.dryRun();
+    expect(manifest.find(itemManifestPath(REF))).toBeFalsy();
+  });
+
   it('performs no Bee I/O', async () => {
     const uploadData = jest.fn();
     const builder = makeBuilder({ uploadData });
@@ -203,8 +290,8 @@ describe('dryRun', () => {
 });
 
 describe('publish — ACT seed guard', () => {
-  it('rejects when a priced item has no ACT seed', async () => {
-    const builder = makeBuilder();
+  it('rejects when a new priced item (no state feed) has no ACT seed', async () => {
+    const builder = makeBuilder(noFeedsBee());
     builder.stageItem(validItem());
     await expect(builder.publish()).rejects.toThrow(/Missing ACT seed for priced item/);
   });

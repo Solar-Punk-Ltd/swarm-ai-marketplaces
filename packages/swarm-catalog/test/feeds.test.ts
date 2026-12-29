@@ -1,5 +1,10 @@
 import { keccak256, toUtf8Bytes, getBytes, concat } from 'ethers';
-import { CATALOG_FEED_TOPIC, stateFeedTopic, readCatalogFeedRoot } from '../src/feeds';
+import {
+  CATALOG_FEED_TOPIC,
+  isFeedNotFound,
+  stateFeedTopic,
+  readCatalogFeedRoot,
+} from '../src/feeds';
 
 const OWNER_A = '0x1111111111111111111111111111111111111111';
 const OWNER_B = '0x2222222222222222222222222222222222222222';
@@ -52,10 +57,47 @@ describe('readCatalogFeedRoot', () => {
     expect(makeFeedReader).toHaveBeenCalledWith(CATALOG_FEED_TOPIC, OWNER_A);
   });
 
+  it.each([
+    ['JSON envelope', JSON.stringify({ root: 'c'.repeat(64) })],
+    ['0x-prefixed root', '0x' + 'c'.repeat(64)],
+    ['short hex', 'c'.repeat(63)],
+    ['non-hex', 'z'.repeat(64)],
+    ['empty payload', ''],
+  ])('rejects a payload that is not a bare 64-char hex root (%s)', async (_label, payload) => {
+    const downloadPayload = jest.fn().mockResolvedValue({ payload: { toUtf8: () => payload } });
+    const bee = { makeFeedReader: () => ({ downloadPayload }) } as never;
+
+    const err = await readCatalogFeedRoot(bee, OWNER_A).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toMatch(/bare 64-char hex Mantaray root/);
+    // Never mistaken for "never published" — a malformed feed must not start a fresh catalog.
+    expect(isFeedNotFound(err)).toBe(false);
+  });
+
+  it('keeps the 404 of an unpublished feed intact', async () => {
+    const notFound = Object.assign(new Error('Request failed with status code 404'), {
+      status: 404,
+    });
+    const downloadPayload = jest.fn().mockRejectedValue(notFound);
+    const bee = { makeFeedReader: () => ({ downloadPayload }) } as never;
+
+    const err = await readCatalogFeedRoot(bee, OWNER_A).catch((e: unknown) => e);
+    expect(isFeedNotFound(err)).toBe(true);
+  });
+
   it('propagates the error when the feed has never been published', async () => {
     const downloadPayload = jest.fn().mockRejectedValue(new Error('feed not found'));
     const bee = { makeFeedReader: () => ({ downloadPayload }) } as never;
 
     await expect(readCatalogFeedRoot(bee, OWNER_A)).rejects.toThrow('feed not found');
+  });
+});
+
+describe('isFeedNotFound', () => {
+  it('is true only for a 404 response error', () => {
+    expect(isFeedNotFound(Object.assign(new Error('not found'), { status: 404 }))).toBe(true);
+    expect(isFeedNotFound(Object.assign(new Error('bad gateway'), { status: 502 }))).toBe(false);
+    expect(isFeedNotFound(new Error('ECONNREFUSED'))).toBe(false);
+    expect(isFeedNotFound(null)).toBe(false);
   });
 });

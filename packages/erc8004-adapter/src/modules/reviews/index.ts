@@ -4,5 +4,6 @@ export * from './document';
 export * from './feed';
 export * from './pop';
 export * from './verify';
+export * from './record';
 export * from './envelope-request';
 export * from './envelopes';
