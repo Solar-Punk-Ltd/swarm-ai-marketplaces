@@ -1,5 +1,5 @@
 import { Duration, Size, type BatchId, type PostageBatchOptions } from '@ethersphere/bee-js';
-import type { Store } from './db.js';
+import type { BatchRow, Store } from './db.js';
 
 /** The slice of Bee the batch manager needs (narrow, so tests can fake it). */
 export interface BatchBee {
@@ -8,6 +8,35 @@ export interface BatchBee {
 }
 
 export type BatchLookup = { batchId: string } | { retryAfter: number };
+
+// How long after a purchase a 404 from Bee is still read as "not seen on-chain yet" rather than
+// "expired and forgotten". A new batch is usable within minutes.
+export const PENDING_GRACE_SECONDS = 3_600;
+
+/**
+ * Where a bought-but-not-yet-usable batch stands. Shared by the batch manager and the top-up job,
+ * so a batch bought ahead of its first review (registration provisioning) is promoted, extended
+ * and, once gone, replaced even if no review ever asks for it first.
+ */
+export async function pendingBatchState(
+  bee: Pick<BatchBee, 'getPostageBatch'>,
+  row: Pick<BatchRow, 'batchId' | 'updatedAt'>,
+  now = Date.now(),
+): Promise<'usable' | 'waiting' | 'gone'> {
+  try {
+    const batch = await bee.getPostageBatch(row.batchId!);
+    if (!batch.usable) return 'waiting';
+    return batch.duration.toSeconds() > 0 ? 'usable' : 'gone';
+  } catch (err) {
+    // Bee answers 400 for a batch it has bought but not yet seen on-chain, and 404 once an
+    // expired batch is forgotten. Only trust a 404 well after the purchase; anything else may be
+    // transient.
+    const age = now - Date.parse(row.updatedAt);
+    return (err as { status?: number }).status === 404 && age > PENDING_GRACE_SECONDS * 1000
+      ? 'gone'
+      : 'waiting';
+  }
+}
 
 /**
  * One marketplace-owned postage batch per seller, bought lazily on the seller's first review.
@@ -39,14 +68,14 @@ export class BatchManager {
     }
 
     if (row?.status === 'pending' && row.batchId) {
-      // Bee answers 400 for a batch it has bought but not yet seen on-chain: that is "not usable
-      // yet", not a server failure.
-      const batch = await this.bee.getPostageBatch(row.batchId).catch(() => ({ usable: false }));
-      if (batch.usable) {
+      const state = await pendingBatchState(this.bee, row);
+      if (state === 'usable') {
         this.store.setBatch(key, 'usable', row.batchId);
         return { batchId: row.batchId };
       }
-      return this.retry();
+      if (state === 'waiting') return this.retry();
+      // Bought but never used, and expired meanwhile: buy a new one below.
+      this.store.setBatch(key, 'expired', row.batchId);
     }
 
     // No batch yet, a failed purchase, an expired batch (not topped up), or a purchase interrupted

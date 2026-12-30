@@ -1,11 +1,12 @@
 import { Duration } from '@ethersphere/bee-js';
+import { pendingBatchState } from './batches.js';
 import type { BatchRow, BatchStatus } from './db.js';
 import type { BatchTopUp } from './marketplace-config.js';
 import type { SellerReputation } from './reputation.js';
 
 /** The slice of Bee the top-up job needs (narrow, so tests can fake it). */
 export interface TopUpBee {
-  getPostageBatch(batchId: string): Promise<{ duration: Duration }>;
+  getPostageBatch(batchId: string): Promise<{ usable: boolean; duration: Duration }>;
   getDurationExtensionCost(
     batchId: string,
     duration: Duration,
@@ -16,7 +17,7 @@ export interface TopUpBee {
 export interface TopUpDeps {
   bee: TopUpBee;
   store: {
-    usableBatches(): BatchRow[];
+    batchesInUse(): BatchRow[];
     setBatch(agentId: string, status: BatchStatus, batchId: string | null, error?: string): void;
     recordTopUp(agentId: string, error: string | null): void;
   };
@@ -62,8 +63,25 @@ export class BatchTopUpJob {
       return result;
     }
 
-    for (const { agentId, batchId } of this.deps.store.usableBatches()) {
+    for (const row of this.deps.store.batchesInUse()) {
+      const { agentId, batchId } = row;
       if (!batchId) continue;
+
+      // Bought ahead of the seller's first review (registration provisioning): promote it here,
+      // since no review may come before it would expire.
+      if (row.status === 'pending') {
+        const state = await pendingBatchState(this.deps.bee, row, this.deps.now?.());
+        if (state === 'waiting') {
+          result.skipped.push(agentId);
+          continue;
+        }
+        if (state === 'gone') {
+          this.expire(agentId, batchId, result);
+          continue;
+        }
+        this.deps.store.setBatch(agentId, 'usable', batchId);
+        this.deps.log?.(`agent ${agentId}: batch ${batchId} is usable`);
+      }
 
       let remaining: number;
       try {

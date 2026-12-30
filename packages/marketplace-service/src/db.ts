@@ -102,10 +102,17 @@ export class Store {
     return row ? toBatchRow(row) : null;
   }
 
-  /** Every seller batch that is in use (the top-up job's work list). */
-  usableBatches(): BatchRow[] {
+  /**
+   * Every seller batch that is in use or bought and awaiting first use (the top-up job's work
+   * list). Pending batches count: with registration provisioning they may wait a long time for
+   * the seller's first review and must not expire meanwhile.
+   */
+  batchesInUse(): BatchRow[] {
     const rows = this.db
-      .prepare(`SELECT ${BATCH_COLUMNS} FROM seller_batches WHERE status = 'usable'`)
+      .prepare(
+        `SELECT ${BATCH_COLUMNS} FROM seller_batches
+         WHERE status = 'usable' OR (status = 'pending' AND batch_id IS NOT NULL)`,
+      )
       .all() as BatchDbRow[];
     return rows.map(toBatchRow);
   }

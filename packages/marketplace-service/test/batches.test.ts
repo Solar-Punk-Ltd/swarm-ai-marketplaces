@@ -120,6 +120,45 @@ describe('BatchManager', () => {
     expect(await manager.usableBatch(42n)).toEqual({ batchId: BATCH });
   });
 
+  it('replaces a pending batch that expired before its first use', async () => {
+    const store = new Store(':memory:');
+    store.setBatch('42', 'pending', BATCH);
+    const bee = fakeBee({
+      getPostageBatch: jest.fn(async () => ({ usable: true, duration: Duration.fromSeconds(0) })),
+      buyStorage: jest.fn(async () => new BatchId('cd'.repeat(32))),
+    });
+    const manager = new BatchManager(bee, store, OPTIONS);
+
+    expect(await manager.usableBatch(42n)).toEqual({ retryAfter: 60 });
+    await manager.idle();
+    expect(bee.buyStorage).toHaveBeenCalledTimes(1);
+    expect(store.getBatch('42')).toMatchObject({ status: 'pending', batchId: 'cd'.repeat(32) });
+  });
+
+  it('replaces a pending batch Bee forgot long after the purchase, not a fresh one', async () => {
+    const notFound = () => Object.assign(new Error('not found'), { status: 404 });
+    const store = new Store(':memory:');
+    store.setBatch('42', 'pending', BATCH);
+    const bee = fakeBee({ getPostageBatch: jest.fn().mockRejectedValue(notFound()) });
+    const manager = new BatchManager(bee, store, OPTIONS);
+
+    // Just bought: a 404 may only mean Bee has not seen it on-chain yet.
+    expect(await manager.usableBatch(42n)).toEqual({ retryAfter: 60 });
+    expect(bee.buyStorage).not.toHaveBeenCalled();
+
+    jest.useFakeTimers({
+      now: Date.now() + 2 * 3_600_000,
+      doNotFake: ['nextTick', 'setImmediate'],
+    });
+    try {
+      expect(await manager.usableBatch(42n)).toEqual({ retryAfter: 60 });
+      await manager.idle();
+    } finally {
+      jest.useRealTimers();
+    }
+    expect(bee.buyStorage).toHaveBeenCalledTimes(1);
+  });
+
   it('records a failed purchase and retries it on the next request', async () => {
     const bee = fakeBee({ buyStorage: jest.fn().mockRejectedValueOnce(new Error('no funds')) });
     bee.buyStorage.mockResolvedValue(new BatchId(BATCH));

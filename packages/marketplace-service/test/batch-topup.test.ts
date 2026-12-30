@@ -37,7 +37,7 @@ function setup(remainingDays: Record<string, number>, reputation?: TopUpDeps['re
   const bee = {
     getPostageBatch: jest.fn(async (batchId: string) => {
       const agentId = Object.keys(remainingDays).find((a) => batchOf(a) === batchId)!;
-      return { duration: Duration.fromSeconds(remainingDays[agentId] * 86_400) };
+      return { usable: true, duration: Duration.fromSeconds(remainingDays[agentId] * 86_400) };
     }),
     getDurationExtensionCost: jest.fn(async () => ({ toDecimalString: () => '0.01' })),
     extendStorageDuration: jest.fn(async (batchId: string) => batchId),
@@ -155,5 +155,53 @@ describe('BatchTopUpJob', () => {
     bee.getPostageBatch.mockRejectedValueOnce(new Error('socket hang up'));
     expect((await new BatchTopUpJob(deps, ALL).tick()).failed).toEqual(['1']);
     expect(store.getBatch('1')?.status).toBe('usable');
+  });
+
+  describe('batches bought ahead of the first review (still pending)', () => {
+    it('promotes a pending batch once usable and extends it like any other', async () => {
+      const { bee, store, deps } = setup({ '1': 5 });
+      store.setBatch('1', 'pending', batchOf('1'));
+
+      expect((await new BatchTopUpJob(deps, ALL).tick()).extended).toEqual(['1']);
+      expect(store.getBatch('1')?.status).toBe('usable');
+      expect(bee.extendStorageDuration).toHaveBeenCalledTimes(1);
+    });
+
+    it('leaves a pending batch Bee does not report usable yet', async () => {
+      const { bee, store, deps } = setup({ '1': 5 });
+      store.setBatch('1', 'pending', batchOf('1'));
+      bee.getPostageBatch.mockResolvedValueOnce({ usable: false, duration: Duration.fromDays(5) });
+
+      expect((await new BatchTopUpJob(deps, ALL).tick()).skipped).toEqual(['1']);
+      expect(store.getBatch('1')?.status).toBe('pending');
+      expect(bee.extendStorageDuration).not.toHaveBeenCalled();
+    });
+
+    it('expires a pending batch Bee has forgotten, but not right after the purchase', async () => {
+      const notFound = () => Object.assign(new Error('not found'), { status: 404 });
+      const { bee, store, deps } = setup({ '1': 5 });
+      store.setBatch('1', 'pending', batchOf('1'));
+      const boughtAt = Date.parse(store.getBatch('1')!.updatedAt);
+
+      bee.getPostageBatch.mockRejectedValueOnce(notFound());
+      const fresh = new BatchTopUpJob({ ...deps, now: () => boughtAt + 60_000 }, ALL);
+      expect((await fresh.tick()).skipped).toEqual(['1']);
+      expect(store.getBatch('1')?.status).toBe('pending');
+
+      bee.getPostageBatch.mockRejectedValueOnce(notFound());
+      const later = new BatchTopUpJob({ ...deps, now: () => boughtAt + 2 * 3_600_000 }, ALL);
+      expect((await later.tick()).expired).toEqual(['1']);
+      expect(store.getBatch('1')?.status).toBe('expired');
+    });
+
+    it('ignores a purchase still in flight (no batch id yet)', async () => {
+      const { bee, store, deps } = setup({});
+      store.setBatch('1', 'pending', null);
+      expect(await new BatchTopUpJob(deps, ALL).tick()).toMatchObject({
+        extended: [],
+        skipped: [],
+      });
+      expect(bee.getPostageBatch).not.toHaveBeenCalled();
+    });
   });
 });
