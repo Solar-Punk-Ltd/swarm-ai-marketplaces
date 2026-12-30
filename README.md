@@ -141,7 +141,7 @@ pnpm install
 
 **Configure**
 
-Copy `marketplace.config.example.json` → `marketplace.config.json` at the repo root (see the runbook below). Copy `.env.example` → `.env` in each package that provides one (currently `erc8004-adapter`, `erc8004-dashboard`, `x402-swarm-server`, `catalogue-feed-browser`, `swarm-market-mcp`, `marketplace-service`, `marketplace-ui`) and fill in the values documented in each package's README / CLAUDE.md.
+Copy `marketplace.config.example.json` → `marketplace.config.json` at the repo root (see the runbook and [Marketplace config](#marketplace-config) below). Copy `.env.example` → `.env` in each package that provides one (currently `erc8004-adapter`, `erc8004-dashboard`, `x402-swarm-server`, `catalogue-feed-browser`, `swarm-market-mcp`, `marketplace-service`, `marketplace-ui`) and fill in the values documented in each package's README / CLAUDE.md.
 
 **Run**
 
@@ -193,7 +193,8 @@ Set `treasury`, `taxBps`, optional `factoryOwner`, `acceptedAssets`, `valueFloor
 `reviewBatch.topUp.policy`: `"none"` (review batches expire after `ttlDays`), `"all"` (the
 service extends every seller's batch before it expires) or `"reputation"` (only sellers meeting
 `rules`: `minScore`, `minPopValidCount`, `activeWithinDays`). Leave
-`splitterFactory` / `splitterFactoryDeployBlock` blank: step 2 fills them in.
+`splitterFactory` / `splitterFactoryDeployBlock` blank: step 2 fills them in. Every field is
+described under [Marketplace config](#marketplace-config).
 
 **2. Deploy the SplitterFactory** (operator, `packages/contracts/README.md` § Deploy)
 
@@ -266,6 +267,85 @@ and reputation.
 
 `distribute(token)` on a splitter, or `distributeAll` on the factory, pays the seller and treasury
 (`packages/contracts/README.md` § Collecting).
+
+## Marketplace config
+
+Each marketplace keeps its settings in one file, `marketplace.config.json` at the repo root. Start
+from `marketplace.config.example.json`. The real file is git-ignored, because this repo is the
+framework and not one marketplace. `MARKETPLACE_CONFIG` points at a file elsewhere. The file holds no
+secrets: keys and per-instance settings (ports, RPC URLs, DB paths, indexer tuning) stay in each
+package's `.env`.
+
+**Who reads it**
+
+- **`contracts` `Deploy.s.sol`** reads `treasury`, `taxBps`, `factoryOwner` and `onboardingFee`. It
+  deploys the factory and writes `splitterFactory` and `splitterFactoryDeployBlock` back into the
+  file. Without `MARKETPLACE_CONFIG` it falls back to the `TREASURY_ADDRESS` / `DEFAULT_TAX_BPS` env
+  variables and writes nothing back.
+- **`contracts` `SyncTerms.s.sol`** applies a changed `treasury`, `taxBps` or `onboardingFee` to the
+  deployed factory, using the owner key. It sends only the setters whose value differs.
+- **`marketplace-service`** loads the whole file (`src/marketplace-config.ts`). The default path is
+  `../../marketplace.config.json`, relative to the package. It publishes the values in effect at
+  `GET /v1/marketplace/config`, and the review subset at `GET /v1/reviews/config`.
+- **`swarm-market-mcp`** uses the factory the service publishes when `SPLITTER_FACTORY_ADDRESS` is
+  blank.
+- **`marketplace-ui`** shows the factory's own `treasury()` when `VITE_TREASURY_ADDRESS` is blank.
+
+**Fields**
+
+Defaults are what `marketplace-service` uses when a field is left out. A blank string or `null`
+counts as not set. Token amounts are base-unit integers written as strings.
+
+| Field                               | Default        | Meaning                                                                                                                                                                                               |
+| ----------------------------------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `network`                           | `eip155:84532` | Chain the marketplace runs on (CAIP-2)                                                                                                                                                                |
+| `treasury`                          | —              | Address that receives the sales tax. Read by Deploy / SyncTerms                                                                                                                                       |
+| `taxBps`                            | —              | Sales tax in basis points (`500` = 5%). The contracts cap it at 2000                                                                                                                                  |
+| `factoryOwner`                      | deployer       | Owner of the factory, the only key that can change its terms                                                                                                                                          |
+| `onboardingFee`                     | none           | `{ asset, amount }`: a one-time fee a seller pays when their splitter clone is created. `"0"` or blank = no fee                                                                                       |
+| `splitterFactory`                   | —              | **Written by Deploy.** The marketplace's `SplitterFactory`. `marketplace-service` won't start without it                                                                                              |
+| `splitterFactoryDeployBlock`        | —              | **Written by Deploy.** Where the service starts scanning `SplitterCreated` for accepted clone terms. Unset = only the factory's current terms are accepted                                            |
+| `erc8004.chain`                     | `base-sepolia` | Adapter chain name, used for the default registry addresses                                                                                                                                           |
+| `erc8004.identityRegistry`          | chain default  | Override for the IdentityRegistry address                                                                                                                                                             |
+| `erc8004.reputationRegistry`        | chain default  | Override for the ReputationRegistry address                                                                                                                                                           |
+| `acceptedAssets`                    | required       | Payment tokens that count toward Proof-of-Purchase (at least one)                                                                                                                                     |
+| `valueFloor`                        | `[]`           | `[{ asset, amount }]`: minimum payment for a purchase to back a review. A token with no entry has no floor                                                                                            |
+| `score.min` / `score.max`           | `0` / `100`    | Allowed review score range                                                                                                                                                                            |
+| `score.decimals`                    | `0`            | Fixed-point decimals of the on-chain `value` (0–18)                                                                                                                                                   |
+| `envelopes.maxChunksPerRequest`     | `16`           | Most chunk addresses per envelope request (`too_many_chunks` above it)                                                                                                                                |
+| `envelopes.maxEnvelopesPerPurchase` | 4 × the above  | Most envelopes for one purchase across all requests, retries and edits included (`envelope_quota_exceeded` above it)                                                                                  |
+| `envelopes.requestMaxAgeSeconds`    | `300`          | Oldest signed envelope request accepted (`request_expired`)                                                                                                                                           |
+| `reviewBatch.provisioning`          | `first_review` | When a seller's review batch is bought: on their first review, or `registration` (as soon as the agent links a valid splitter; costlier, since anyone can create a clone)                             |
+| `reviewBatch.sizeMb`                | `1`            | Size of each seller's immutable review batch                                                                                                                                                          |
+| `reviewBatch.ttlDays`               | `30`           | Initial lifetime of a review batch                                                                                                                                                                    |
+| `reviewBatch.retryAfterSeconds`     | `60`           | `retryAfter` sent with `batch_unavailable` while a new batch becomes usable                                                                                                                           |
+| `reviewBatch.topUp.policy`          | `none`         | `none` (batches expire after `ttlDays`), `all` (extend every seller batch) or `reputation` (only sellers that meet `rules`)                                                                           |
+| `reviewBatch.topUp.thresholdDays`   | `14`           | Extend once the remaining lifetime drops below this                                                                                                                                                   |
+| `reviewBatch.topUp.extendDays`      | `30`           | Lifetime added per top-up, paid from the Bee node wallet (xBZZ)                                                                                                                                       |
+| `reviewBatch.topUp.checkHours`      | `24`           | How often batches are checked                                                                                                                                                                         |
+| `reviewBatch.topUp.rules`           | —              | `reputation` policy only, needs at least one rule: `minScore` (on the score scale), `minPopValidCount`, `activeWithinDays` (a counted review within that many days). Every rule that is set must hold |
+
+**Changing tax terms.** The factory on-chain is the record of the tax: a contract can't read the
+file. Edit `treasury`, `taxBps` or `onboardingFee`, then run `SyncTerms.s.sol`:
+
+```bash
+cd packages/contracts
+MARKETPLACE_CONFIG=../../marketplace.config.json PRIVATE_KEY=0x<factory owner> \
+  forge script script/SyncTerms.s.sol:SyncTerms --rpc-url https://sepolia.base.org --broadcast
+```
+
+Clone terms are frozen when the clone is created, so a change applies to new sellers only. Older
+clones keep their terms, and `marketplace-service` still accepts them, because it collects every
+clone's terms from `SplitterCreated`. While the file and the factory disagree, the service logs a
+warning: when the difference appears or changes, and again every few hours while it lasts.
+
+**Deprecated env overrides.** `marketplace-service` used to take these values from env. These
+variables still override the file, and each one logs a deprecation warning at startup:
+`NETWORK`, `SPLITTER_FACTORY_ADDRESS`, `ACCEPTED_ASSETS`, `VALUE_FLOOR`, `SCORE_MIN` /
+`SCORE_MAX` / `SCORE_DECIMALS`, `MAX_CHUNKS_PER_REQUEST`, `MAX_ENVELOPES_PER_PURCHASE`,
+`REQUEST_MAX_AGE_SECONDS`, `REVIEW_BATCH_SIZE_MB`, `REVIEW_BATCH_TTL_DAYS`,
+`BATCH_RETRY_AFTER_SECONDS`, `ERC8004_CHAIN`, `IDENTITY_REGISTRY`, `REPUTATION_REGISTRY`.
+`SPLITTER_TERMS` is gone: accepted terms come from the chain.
 
 ## Key environment variables
 
