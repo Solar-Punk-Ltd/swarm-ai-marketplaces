@@ -270,6 +270,7 @@ Add `list_purchases` (no inputs; optional `unreviewedOnly: boolean`) returning t
 - Run without build: `npx tsx src/index.ts`; all packages: `pnpm dev`; build: `pnpm build`
 - Test one package: `pnpm --filter <package-name> test`
 - `packages/contracts` needs Foundry (`forge`); its scripts skip with a warning when absent (CI: `REQUIRE_FOUNDRY=1`)
+- Deploy a whole marketplace (factory, `marketplace-service` in Docker Compose, `marketplace-ui` to a Swarm feed): `deploy/marketplace.sh`, driven by `marketplace.config.json` plus `deploy/marketplace.env` (keys and per-instance settings)
 
 ## Marketplace config
 

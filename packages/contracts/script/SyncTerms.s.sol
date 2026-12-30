@@ -29,8 +29,17 @@ contract SyncTerms is Script, MarketplaceConfigReader {
 
         bool treasuryChanged = factory.treasury() != treasury;
         bool taxChanged = factory.defaultTaxBps() != taxBps;
-        bool feeChanged = factory.onboardingFee() != fee
-            || (fee > 0 && factory.onboardingFeeToken() != feeToken);
+        // Factories deployed before the onboarding fee have no getter: they charge nothing and
+        // cannot be given a fee.
+        bool feeSupported = true;
+        uint256 currentFee;
+        try factory.onboardingFee() returns (uint256 f) {
+            currentFee = f;
+        } catch {
+            feeSupported = false;
+        }
+        require(feeSupported || fee == 0, "Factory predates the onboarding fee: redeploy it to charge one");
+        bool feeChanged = feeSupported && (currentFee != fee || (fee > 0 && factory.onboardingFeeToken() != feeToken));
         if (!treasuryChanged && !taxChanged && !feeChanged) {
             console2.log("Factory terms already match the marketplace config");
             return;
@@ -44,6 +53,8 @@ contract SyncTerms is Script, MarketplaceConfigReader {
 
         console2.log("Factory treasury:", factory.treasury());
         console2.log("Factory defaultTaxBps:", factory.defaultTaxBps());
-        console2.log("Factory onboardingFee:", factory.onboardingFee(), factory.onboardingFeeToken());
+        if (feeSupported) {
+            console2.log("Factory onboardingFee:", factory.onboardingFee(), factory.onboardingFeeToken());
+        }
     }
 }

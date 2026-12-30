@@ -166,6 +166,25 @@ pnpm lint        # eslint .
 pnpm format      # prettier --write .
 ```
 
+## Deploy a marketplace
+
+`deploy/marketplace.sh` runs the operator side in one command from `marketplace.config.json`:
+
+1. Deploys the `SplitterFactory` and writes `splitterFactory` / `splitterFactoryDeployBlock` back into the config. On a re-run it keeps the factory and applies any changed `treasury` / `taxBps` / `onboardingFee` with `SyncTerms`; pass `--redeploy` to deploy a new factory.
+2. Starts `marketplace-service` with Docker Compose (`deploy/docker-compose.yml`) and waits until it serves that factory.
+3. Builds `marketplace-ui` for the factory and uploads it to a Swarm feed.
+
+```bash
+cp marketplace.config.example.json marketplace.config.json   # marketplace values
+cp deploy/marketplace.env.example deploy/marketplace.env      # keys, RPC, Bee, Swarm (git-ignored)
+deploy/marketplace.sh            # --skip-contracts | --skip-service | --skip-ui | --redeploy
+deploy/marketplace.sh --down     # stop the service
+```
+
+Needs Node, pnpm, Docker and a Bee node with xBZZ + xDAI. Foundry is used when installed;
+otherwise the script runs it from the `ghcr.io/foundry-rs/foundry` image. The runbook below covers
+the same steps by hand, plus the seller and buyer sides.
+
 ## End-to-end runbook
 
 From an empty checkout to a reviewed purchase on Base Sepolia. Each step names the package doc

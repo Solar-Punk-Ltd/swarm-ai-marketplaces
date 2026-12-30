@@ -1,0 +1,12 @@
+**/node_modules
+**/dist
+**/data
+**/.env
+**/.env.*
+!**/.env.example
+.git
+deploy/marketplace.env
+packages/contracts/lib
+packages/contracts/out
+packages/contracts/cache
+packages/contracts/broadcast

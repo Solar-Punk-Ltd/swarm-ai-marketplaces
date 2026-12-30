@@ -1,0 +1,33 @@
+# marketplace-service for one marketplace. Started by deploy/marketplace.sh, which sets the project
+# name per factory (several marketplaces can run side by side on different SERVICE_PORTs) and passes
+# deploy/marketplace.env for interpolation. Only the variables below reach the container: the deploy
+# keys in marketplace.env never do.
+services:
+  marketplace-service:
+    build:
+      context: ..
+      dockerfile: deploy/marketplace-service.Dockerfile
+    restart: unless-stopped
+    ports:
+      - '${SERVICE_PORT:-3100}:3100'
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
+    volumes:
+      - ../marketplace.config.json:/config/marketplace.config.json:ro
+      - data:/data
+    environment:
+      MARKETPLACE_CONFIG: /config/marketplace.config.json
+      PORT: '3100'
+      DB_PATH: /data/marketplace.db
+      RPC_URL: ${RPC_URL:?RPC_URL is required}
+      ARCHIVE_RPC_URL: ${ARCHIVE_RPC_URL:-}
+      LOG_RANGE_MAX: ${LOG_RANGE_MAX:-200}
+      BEE_API_URL: ${BEE_API_URL:-http://host.docker.internal:1633}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-*}
+      INDEXER_ENABLED: ${INDEXER_ENABLED:-true}
+      INDEXER_START_BLOCK: ${INDEXER_START_BLOCK:-}
+      INDEXER_CONFIRMATIONS: ${INDEXER_CONFIRMATIONS:-5}
+      INDEXER_POLL_SECONDS: ${INDEXER_POLL_SECONDS:-15}
+
+volumes:
+  data:

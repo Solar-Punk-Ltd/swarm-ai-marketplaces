@@ -99,7 +99,7 @@ Foundry is **not** a pnpm dependency — install it separately:
 ```bash
 curl -L https://foundry.paradigm.xyz | bash && foundryup   # https://getfoundry.sh
 cd packages/contracts
-forge install foundry-rs/forge-std OpenZeppelin/openzeppelin-contracts
+forge install foundry-rs/forge-std OpenZeppelin/openzeppelin-contracts@v5.4.0   # later OZ needs solc > 0.8.30
 ```
 
 Scripts route through `scripts/forge.mjs`, which **skips** with a warning when `forge` is absent so

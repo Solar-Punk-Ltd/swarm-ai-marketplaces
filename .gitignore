@@ -53,3 +53,6 @@ Thumbs.db
 # Per-deployment marketplace config (copy marketplace.config.example.json). A marketplace built on
 # this framework may commit its own; the framework repo ships only the example.
 marketplace.config.json
+
+# deploy/marketplace.sh per-instance settings and keys
+deploy/marketplace.env
