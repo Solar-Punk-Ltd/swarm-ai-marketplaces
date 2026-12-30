@@ -152,6 +152,12 @@ describe('parseMarketplaceConfig', () => {
     expect(() =>
       parseMarketplaceConfig({ ...fileBody, reviewBatch: { provisioning: 'onboarding' } }),
     ).toThrow('provisioning');
+    expect(() => parseMarketplaceConfig({ ...fileBody, reviewBatch: { ttlDays: 0 } })).toThrow(
+      'reviewBatch.ttlDays',
+    );
+    expect(() => parseMarketplaceConfig({ ...fileBody, reviewBatch: { sizeMb: 0 } })).toThrow(
+      'reviewBatch.sizeMb',
+    );
     expect(() => parseMarketplaceConfig({ ...fileBody, score: { min: 6, max: 5 } })).toThrow(
       'score.min',
     );
@@ -211,6 +217,13 @@ describe('loadConfig', () => {
     expect(config.splitterFactoryDeployBlock).toBeUndefined();
     expect(config.reviewBatch.provisioning).toBe('first_review');
     expect(config.reviewBatch.topUp.policy).toBe('none');
+  });
+
+  it('rejects a zero batch size or TTL from the deprecated env variables', () => {
+    env({ MARKETPLACE_CONFIG: writeConfig(fileBody), REVIEW_BATCH_TTL_DAYS: '0' });
+    expect(() => loadConfig()).toThrow('REVIEW_BATCH_TTL_DAYS must be at least 1');
+    env({ MARKETPLACE_CONFIG: writeConfig(fileBody), REVIEW_BATCH_SIZE_MB: '0' });
+    expect(() => loadConfig()).toThrow('REVIEW_BATCH_SIZE_MB must be at least 1');
   });
 
   it('requires the factory and accepted assets — no marketplace value has a default', () => {

@@ -124,6 +124,12 @@ export function loadConfig(): ServiceConfig {
     return parse(raw);
   };
   const envNumber = (name: string) => fromEnv(name, () => envInt(name) as number);
+  const envPositive = (name: string) =>
+    fromEnv(name, () => {
+      const value = envInt(name) as number;
+      if (value < 1) throw new Error(`${name} must be at least 1`);
+      return value;
+    });
   const missing = (field: string, envName: string) =>
     new Error(`Missing ${field} in ${path} (or the deprecated ${envName} env variable)`);
 
@@ -184,8 +190,8 @@ export function loadConfig(): ServiceConfig {
     beeApiUrl: process.env.BEE_API_URL ?? 'http://localhost:1633',
     reviewBatch: {
       provisioning: file?.reviewBatch.provisioning ?? 'first_review',
-      sizeMb: envNumber('REVIEW_BATCH_SIZE_MB') ?? file?.reviewBatch.sizeMb ?? 1,
-      ttlDays: envNumber('REVIEW_BATCH_TTL_DAYS') ?? file?.reviewBatch.ttlDays ?? 30,
+      sizeMb: envPositive('REVIEW_BATCH_SIZE_MB') ?? file?.reviewBatch.sizeMb ?? 1,
+      ttlDays: envPositive('REVIEW_BATCH_TTL_DAYS') ?? file?.reviewBatch.ttlDays ?? 30,
       retryAfterSeconds:
         envNumber('BATCH_RETRY_AFTER_SECONDS') ?? file?.reviewBatch.retryAfterSeconds ?? 60,
       topUp: file?.reviewBatch.topUp ?? {

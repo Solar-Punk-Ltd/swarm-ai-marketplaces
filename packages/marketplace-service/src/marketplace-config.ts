@@ -212,8 +212,8 @@ export function parseMarketplaceConfig(
     },
     reviewBatch: {
       provisioning: provisioning as BatchProvisioning,
-      sizeMb: int(batch.sizeMb, 'reviewBatch.sizeMb', 1),
-      ttlDays: int(batch.ttlDays, 'reviewBatch.ttlDays', 30),
+      sizeMb: positive(batch.sizeMb, 'reviewBatch.sizeMb', 1),
+      ttlDays: positive(batch.ttlDays, 'reviewBatch.ttlDays', 30),
       retryAfterSeconds: int(batch.retryAfterSeconds, 'reviewBatch.retryAfterSeconds', 60),
       topUp: {
         policy: policy as TopUpPolicy,
