@@ -103,8 +103,14 @@ forge_run() {
   else
     need docker
     local host_repo="$REPO"
-    command -v cygpath >/dev/null 2>&1 && host_repo="$(cygpath -w "$REPO")"
-    MSYS_NO_PATHCONV=1 docker run --rm \
+    # The image runs as its own non-root user, which can't write a checkout owned by someone
+    # else (lib/, out/, the config): run as the caller instead. HOME holds forge's solc cache.
+    local user=(--user "$(id -u):$(id -g)" -e HOME=/tmp)
+    if command -v cygpath >/dev/null 2>&1; then
+      host_repo="$(cygpath -w "$REPO")"
+      user=() # Docker Desktop on Windows maps bind-mount ownership itself
+    fi
+    MSYS_NO_PATHCONV=1 docker run --rm "${user[@]}" \
       -v "$host_repo:/repo" -w /repo/packages/contracts \
       -e PRIVATE_KEY -e MARKETPLACE_CONFIG -e DEPLOYMENT_NAME -e RPC_URL -e ETHERSCAN_API_KEY \
       --entrypoint forge "$FOUNDRY_IMAGE" "$@"
