@@ -155,7 +155,10 @@ explanatory `warnings[]` entry; the next call repairs it.
 **Onboarding fee.** When the marketplace's factory charges one (`onboardingFee` in its
 `marketplace.config.json`), deploying the clone pays it from `PRIVATE_KEY`: `ensureSplitter` checks
 the balance, approves exactly the fee if needed, then calls `createSplitter`, which pulls it to the
-treasury. The wallet must hold the fee token. `splitter.onboardingFee` reports what a deploy would
+treasury. A new clone's address and terms are taken from the `SplitterCreated` event in the receipt,
+never read back: right after the transaction a load-balanced RPC may not have the block yet, so
+`splitterOf` would still say "none" and the seller's first `register_agent` would fail. For the
+same reason it waits for the approval to show in `allowance` before `createSplitter`. The wallet must hold the fee token. `splitter.onboardingFee` reports what a deploy would
 pay (`would-deploy`, also in `get_split_contract` while no clone exists) or what was paid
 (`deployed`). An existing clone costs nothing; a short balance fails the splitter step with a
 readable error.

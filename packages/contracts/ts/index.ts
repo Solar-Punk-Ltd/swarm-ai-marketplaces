@@ -1,5 +1,5 @@
 import type { Account, Address, Chain, Hash, PublicClient, WalletClient } from 'viem';
-import { erc20Abi, getAddress } from 'viem';
+import { erc20Abi, getAddress, parseEventLogs } from 'viem';
 import { REVENUE_SPLITTER_ABI, SPLITTER_FACTORY_ABI } from './abis';
 
 export { REVENUE_SPLITTER_ABI, SPLITTER_FACTORY_ABI } from './abis';
@@ -85,22 +85,60 @@ export async function onboardingFee(
   return { token, amount };
 }
 
+/** How long to wait for a load-balanced RPC to catch up with a block we know was mined. */
+export interface LagOptions {
+  attempts?: number;
+  delayMs?: number;
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Re-reads until `done` holds. A receipt proves a block was mined, but a load-balanced RPC may
+ * answer the next call from a node that has not imported it yet, so reads right after a write can
+ * still see the old state.
+ */
+async function readUntil<T>(
+  read: () => Promise<T>,
+  done: (value: T) => boolean,
+  lag: LagOptions,
+): Promise<T> {
+  const attempts = lag.attempts ?? 10;
+  let value = await read();
+  for (let i = 1; i < attempts && !done(value); i++) {
+    await sleep(lag.delayMs ?? 1_000);
+    value = await read();
+  }
+  return value;
+}
+
+async function waitForSuccess(client: PublicClient, hash: Hash, what: string) {
+  const receipt = await client.waitForTransactionReceipt({ hash });
+  if (receipt.status !== 'success') throw new Error(`${what} reverted in ${hash}.`);
+  return receipt;
+}
+
 /**
  * Deploy the seller's splitter if it does not exist yet, and return its address either way.
  * `createSplitter` is idempotent on-chain, but the read short-circuits the tx in the common case.
  *
  * When the factory charges an onboarding fee, the wallet pays it: this checks its balance (a
  * readable error instead of a revert) and approves exactly the fee if the allowance is short.
+ *
+ * A new clone's address and terms come from the `SplitterCreated` event in the receipt, not from
+ * reading the chain back: right after the transaction the RPC may not have the block yet.
  */
 export async function ensureSplitter(
   publicClient: PublicClient,
   walletClient: ReadyWalletClient,
   factory: Address,
   seller: Address,
+  lag: LagOptions = {},
 ): Promise<{
   splitter: Address;
   deployed: boolean;
   txHash?: Hash;
+  terms?: SplitterTerms; // set whenever this call sent createSplitter
   feePaid?: OnboardingFee & { approveTxHash?: Hash };
 }> {
   const existing = await splitterOf(publicClient, factory, seller);
@@ -139,7 +177,26 @@ export async function ensureSplitter(
         account: walletClient.account,
         chain: walletClient.chain,
       });
-      await publicClient.waitForTransactionReceipt({ hash: approveTxHash });
+      await waitForSuccess(publicClient, approveTxHash, 'Onboarding fee approval');
+      // createSplitter's gas estimate would revert on the fee pull if it ran on a node that has
+      // not seen the approval yet.
+      const seen = await readUntil(
+        () =>
+          publicClient.readContract({
+            address: fee.token,
+            abi: erc20Abi,
+            functionName: 'allowance',
+            args: [payer, getAddress(factory)],
+          }),
+        (value) => value >= fee.amount,
+        lag,
+      );
+      if (seen < fee.amount) {
+        throw new Error(
+          `Approval ${approveTxHash} was mined, but the RPC still reports an allowance of ${seen}. ` +
+            'Retry: the approval is kept.',
+        );
+      }
     }
   }
 
@@ -151,18 +208,51 @@ export async function ensureSplitter(
     account: walletClient.account,
     chain: walletClient.chain,
   });
-  await publicClient.waitForTransactionReceipt({ hash: txHash });
+  const receipt = await waitForSuccess(publicClient, txHash, 'createSplitter');
+  const feePaid = fee ? { ...fee, approveTxHash } : undefined;
 
-  // The address is only knowable after the fact, so read it back rather than deriving it.
-  const splitter = await splitterOf(publicClient, factory, seller);
+  const created = parseEventLogs({
+    abi: SPLITTER_FACTORY_ABI,
+    eventName: 'SplitterCreated',
+    logs: receipt.logs,
+  }).find(
+    (log) =>
+      getAddress(log.address) === getAddress(factory) &&
+      getAddress(log.args.seller) === getAddress(seller),
+  );
+  if (created) {
+    const { splitter, treasury, taxBps } = created.args;
+    return {
+      splitter: getAddress(splitter),
+      deployed: true,
+      txHash,
+      terms: { seller: getAddress(seller), treasury: getAddress(treasury), taxBps },
+      feePaid,
+    };
+  }
+
+  // No event: another transaction created the clone first, and ours was the idempotent no-op
+  // (no fee pulled). The RPC may still lag behind that transaction too.
+  const splitter = await readUntil(
+    () => splitterOf(publicClient, factory, seller),
+    (value) => value !== undefined,
+    lag,
+  );
   if (!splitter) {
     throw new Error(`createSplitter succeeded in ${txHash} but splitterOf(${seller}) is unset.`);
   }
+  // Same lag for the clone itself: a node that does not have it yet fails these reads. A last
+  // plain read surfaces the real error if they never succeed.
+  const terms = await readUntil(
+    () => splitterTerms(publicClient, splitter).catch(() => undefined),
+    (value) => value !== undefined,
+    lag,
+  );
   return {
     splitter,
-    deployed: true,
+    deployed: false,
     txHash,
-    feePaid: fee ? { ...fee, approveTxHash } : undefined,
+    terms: terms ?? (await splitterTerms(publicClient, splitter)),
   };
 }
 

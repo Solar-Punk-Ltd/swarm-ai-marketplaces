@@ -194,13 +194,12 @@ export async function createSplitter(ctx: SplitterContext): Promise<CreateSplitt
     };
   }
 
-  const { splitter, deployed, txHash, feePaid } = await ensureSplitter(
-    client,
-    walletClient(),
-    ctx.factory,
-    ctx.seller,
-  );
-  const terms = await splitterTerms(client, splitter);
+  const ensured = await ensureSplitter(client, walletClient(), ctx.factory, ctx.seller);
+  const { splitter, deployed, txHash, feePaid } = ensured;
+  // ensureSplitter returns the terms whenever it sent createSplitter (from the creation event, or
+  // read with retries): reading them here right after the transaction could hit an RPC node that
+  // does not have the clone yet.
+  const terms = ensured.terms ?? (await splitterTerms(client, splitter));
   return {
     splitter,
     seller: ctx.seller,
